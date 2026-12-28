@@ -1,6 +1,6 @@
 # VeloDown
 
-一款替代迅雷的现代开源多协议桌面下载器（**Wails v2 + 纯 Go 下载内核 + React/TS/Tailwind UI + Chrome/Edge MV3 浏览器接管扩展**），Windows 平台全程零 CGO 依赖，轻量单文件部署。
+一款现代开源多协议桌面下载器（**Wails v2 + 纯 Go 下载内核 + React/TS/Tailwind UI + Chrome/Edge MV3 浏览器接管扩展**），Windows 平台全程零 CGO 依赖，轻量单文件部署。
 
 ## 核心特性
 
