@@ -1,0 +1,27 @@
+# Binaries & build outputs
+build/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+*.vdlpart
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/wailsjs/
+frontend/package.json.md5
+
+# Local runtime data & reports
+data/
+*.db
+*.log
+code_audit_report.md
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

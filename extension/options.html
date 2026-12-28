@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>VeloDown 扩展接管规则设置</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "Segoe UI Variable", "Microsoft YaHei UI", system-ui, sans-serif;
+      background: #090d16;
+      color: #e2e8f0;
+      padding: 32px 16px;
+      font-size: 13.5px;
+    }
+    .container { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+    h1 { font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    .sub { color: #94a3b8; font-size: 12.5px; margin-top: 4px; }
+    .card {
+      background: #0f172a; border: 1px solid #1e293b; border-radius: 16px;
+      padding: 20px; display: flex; flex-direction: column; gap: 14px;
+    }
+    .card h2 { font-size: 14.5px; color: #38bdf8; }
+    .grid { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; }
+    label.field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #cbd5e1; }
+    input[type="text"], input[type="number"], select, textarea {
+      background: #090d16; border: 1px solid #334155; color: #f8fafc;
+      border-radius: 10px; padding: 9px 12px; font-size: 13px;
+      font-family: Consolas, "Segoe UI Variable", monospace;
+    }
+    input:focus, textarea:focus, select:focus { outline: none; border-color: #0ea5e9; }
+    .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .check { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; }
+    input[type="checkbox"] { accent-color: #0ea5e9; width: 16px; height: 16px; }
+    .btn {
+      border: none; border-radius: 10px; padding: 9px 16px; font-size: 13px;
+      font-weight: 600; cursor: pointer;
+    }
+    .btn-primary { background: linear-gradient(90deg, #0ea5e9, #4f46e5); color: #fff; }
+    .btn-secondary { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; }
+    .btn-emerald { background: #059669; color: #fff; }
+    .hint { font-size: 11.5px; color: #94a3b8; line-height: 1.5; }
+    .status-msg { padding: 10px 14px; border-radius: 10px; font-size: 12.5px; display: none; }
+    .status-ok { background: rgba(16,185,129,0.15); border: 1px solid rgba(16,185,129,0.3); color: #34d399; }
+    .status-err { background: rgba(244,63,94,0.15); border: 1px solid rgba(244,63,94,0.3); color: #fb7185; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div>
+      <h1>VeloDown 浏览器扩展设置</h1>
+      <p class="sub">配置本地客户端通信端口、安全配对 Token、下载过滤规则与流媒体嗅探</p>
+    </div>
+
+    <div id="statusMsg" class="status-msg"></div>
+
+    <div class="card">
+      <h2>1. 桌面端连接与安全配对</h2>
+      <div class="grid">
+        <label class="field">
+          本地端口 (127.0.0.1)
+          <input type="number" id="port" min="1024" max="65535" />
+        </label>
+        <label class="field">
+          安全配对 API Token（从 VeloDown 偏好设置复制）
+          <input type="text" id="token" placeholder="粘贴 32 位 API Token..." />
+        </label>
+      </div>
+      <div class="row">
+        <button id="btnTest" class="btn btn-secondary">测试连接</button>
+        <button id="btnAutoPair" class="btn btn-emerald">通过 Native Host 自动同步配对</button>
+      </div>
+      <div class="hint">
+        当前扩展 ID：<code id="extId" style="color:#38bdf8;font-family:Consolas,monospace;"></code>
+        <button id="btnCopyExtId" class="btn btn-secondary" style="padding:3px 9px;font-size:11px;margin-left:6px;">复制扩展 ID</button>
+        <br/>把上方扩展 ID 粘贴到 VeloDown 桌面端「偏好设置 → 一键注册唤醒」，即可实现关闭桌面端时也能被浏览器自动唤醒。
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>2. 接管行为与流媒体嗅探</h2>
+      <div class="row" style="gap:20px;">
+        <label class="check"><input type="checkbox" id="enabled" /> 启用浏览器下载接管</label>
+        <label class="check"><input type="checkbox" id="sniffMedia" /> 启用网页流媒体嗅探 (m3u8 / MP4 / 音频)</label>
+        <label class="check"><input type="checkbox" id="autoWake" /> 客户端离线时尝试自动唤醒</label>
+      </div>
+      <div class="grid">
+        <label class="field">
+          接管交互模式
+          <select id="takeoverMode">
+            <option value="inherit">跟随客户端设置</option>
+            <option value="confirm">弹窗确认（选择目录与线程）</option>
+            <option value="silent">静默极速接管（直接开下）</option>
+          </select>
+        </label>
+        <label class="field">
+          最小接管文件体积 (MB，填 0 表示所有大小都接管)
+          <input type="number" id="minSizeMB" min="0" step="0.5" />
+        </label>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>3. 文件类型与站点过滤规则</h2>
+      <label class="field">
+        仅接管以下后缀（留空表示除排除列表外全部接管，逗号分隔，例如 zip,rar,7z,exe,mp4,iso）
+        <input type="text" id="includeExts" placeholder="留空 = 不限制后缀白名单" />
+      </label>
+      <label class="field">
+        排除以下后缀（始终交给浏览器原生下载）
+        <input type="text" id="excludeExts" />
+      </label>
+      <label class="field">
+        站点域名黑名单（每行一个或逗号分隔，这些网站不接管）
+        <textarea id="excludeDomains" rows="3" placeholder="example.com&#10;internal.company.local"></textarea>
+      </label>
+    </div>
+
+    <div class="row" style="justify-content:flex-end;">
+      <button id="btnSave" class="btn btn-primary">保存全部设置</button>
+    </div>
+  </div>
+  <script src="options.js"></script>
+</body>
+</html>
