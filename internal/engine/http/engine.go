@@ -35,6 +35,7 @@ type ProgressUpdate struct {
 	Resumable   bool
 	FinalURL    string
 	Filename    string
+	FilePath    string
 	MimeType    string
 	Segments    []model.Segment
 }
@@ -45,22 +46,38 @@ type Callbacks struct {
 }
 
 type Engine struct {
+	mu            sync.RWMutex
 	client        *http.Client
+	proxyURL      string
 	defaultUA     string
 	globalLimiter *engine.SpeedLimiter
 }
 
 func New(proxyURL, defaultUA string, globalLimiter *engine.SpeedLimiter) *Engine {
+	proxyURL = strings.TrimSpace(proxyURL)
 	return &Engine{
 		client:        NewHTTPClient(proxyURL),
+		proxyURL:      proxyURL,
 		defaultUA:     defaultUA,
 		globalLimiter: globalLimiter,
 	}
 }
 
 func (e *Engine) UpdateConfig(proxyURL, defaultUA string) {
-	e.client = NewHTTPClient(proxyURL)
+	proxyURL = strings.TrimSpace(proxyURL)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.client == nil || e.proxyURL != proxyURL {
+		e.client = NewHTTPClient(proxyURL)
+		e.proxyURL = proxyURL
+	}
 	e.defaultUA = defaultUA
+}
+
+func (e *Engine) getConfig() (*http.Client, string) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.client, e.defaultUA
 }
 
 // Probe inspects a URL via HEAD (with GET bytes=0-0 fallback) to resolve filename,
@@ -76,15 +93,17 @@ func (e *Engine) Probe(ctx context.Context, rawURL string, headers map[string]st
 	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
+	client, defaultUA := e.getConfig()
+
 	// Step 1: Try HEAD
 	headReq, err := http.NewRequestWithContext(probeCtx, http.MethodHead, rawURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("invalid url: %w", err)
 	}
-	ApplyHeaders(headReq, headers, e.defaultUA)
+	ApplyHeaders(headReq, headers, defaultUA)
 
 	needRangeProbe := true
-	if resp, err := e.client.Do(headReq); err == nil {
+	if resp, err := client.Do(headReq); err == nil {
 		_ = resp.Body.Close()
 		if resp.Request != nil && resp.Request.URL != nil {
 			res.FinalURL = resp.Request.URL.String()
@@ -108,10 +127,10 @@ func (e *Engine) Probe(ctx context.Context, rawURL string, headers map[string]st
 		if err != nil {
 			return res, err
 		}
-		ApplyHeaders(getReq, headers, e.defaultUA)
+		ApplyHeaders(getReq, ScopeHeadersForRedirect(rawURL, res.FinalURL, headers), defaultUA)
 		getReq.Header.Set("Range", "bytes=0-0")
 
-		resp, err := e.client.Do(getReq)
+		resp, err := client.Do(getReq)
 		if err != nil {
 			return nil, fmt.Errorf("probe request failed: %w", err)
 		}
@@ -433,6 +452,7 @@ func (e *Engine) Download(ctx context.Context, task *model.Task, taskLimiter *en
 			Resumable:   resumable,
 			FinalURL:    finalURL,
 			Filename:    filename,
+			FilePath:    filePath,
 			MimeType:    mimeType,
 			Segments:    outSegs,
 		}
@@ -502,12 +522,13 @@ func (e *Engine) Download(ctx context.Context, task *model.Task, taskLimiter *en
 			if err != nil {
 				return err
 			}
-			ApplyHeaders(req, task.Headers, e.defaultUA)
+			client, defaultUA := e.getConfig()
+			ApplyHeaders(req, ScopeHeadersForRedirect(task.URL, finalURL, task.Headers), defaultUA)
 			if resumable && endPos >= 0 {
 				req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", curPos, endPos))
 			}
 
-			resp, err := e.client.Do(req)
+			resp, err := client.Do(req)
 			if err != nil {
 				lastErr = err
 				if dlCtx.Err() != nil {
@@ -699,6 +720,7 @@ func (e *Engine) Download(ctx context.Context, task *model.Task, taskLimiter *en
 	if err := os.Rename(partPath, filePath); err != nil {
 		return fmt.Errorf("finalize file rename: %w", err)
 	}
+	_ = util.WriteMarkOfTheWeb(filePath, finalURL, task.Referer)
 
 	finalSnap.TotalSize = totalSize
 	finalSnap.Downloaded = totalSize

@@ -1,9 +1,7 @@
 const NATIVE_HOST = 'com.velodown.host'
 
-const DEFAULT_CONFIG = {
+const DEFAULT_SYNC_CONFIG = {
   enabled: true,
-  port: 16888,
-  token: '',
   takeoverMode: 'inherit', // 'inherit' | 'confirm' | 'silent'
   minSizeMB: 1,
   includeExts: '',
@@ -13,18 +11,165 @@ const DEFAULT_CONFIG = {
   autoWake: true,
 }
 
-// Per-tab sniffed media map: tabId -> Map<url, mediaItem>
-const tabMedia = new Map()
+const DEFAULT_LOCAL_CONFIG = {
+  port: 16888,
+  token: '',
+}
+
+const LOCAL_ONLY_KEYS = new Set(['port', 'token'])
+const TAB_MEDIA_PREFIX = 'tabMedia:'
+const MAX_MEDIA_PER_TAB = 30
+
+// Fallback in-memory storage if chrome.storage.session is unavailable
+const memoryTabMedia = new Map()
+// Per-tab promise queue to serialize session storage read-modify-write updates
+const tabMediaQueues = new Map()
 // Short-lived request header cache: requestId -> { referer, origin, userAgent }
 const reqHeadersCache = new Map()
 
+function hasSessionStorage() {
+  return Boolean(chrome.storage && chrome.storage.session)
+}
+
+function enqueueTabMediaOp(tabId, fn) {
+  const prev = tabMediaQueues.get(tabId) || Promise.resolve()
+  const next = prev.then(fn, fn)
+  tabMediaQueues.set(tabId, next)
+  next.finally(() => {
+    if (tabMediaQueues.get(tabId) === next) {
+      tabMediaQueues.delete(tabId)
+    }
+  })
+  return next
+}
+
+async function getTabMediaList(tabId) {
+  if (tabId == null || tabId < 0) return []
+  const key = `${TAB_MEDIA_PREFIX}${tabId}`
+  if (hasSessionStorage()) {
+    try {
+      const data = await chrome.storage.session.get(key)
+      return Array.isArray(data[key]) ? data[key] : []
+    } catch {}
+  }
+  return memoryTabMedia.get(tabId) || []
+}
+
+async function setTabMediaList(tabId, items) {
+  if (tabId == null || tabId < 0) return
+  const key = `${TAB_MEDIA_PREFIX}${tabId}`
+  if (hasSessionStorage()) {
+    try {
+      if (items.length === 0) {
+        await chrome.storage.session.remove(key)
+      } else {
+        await chrome.storage.session.set({ [key]: items })
+      }
+      return
+    } catch {}
+  }
+  if (items.length === 0) {
+    memoryTabMedia.delete(tabId)
+  } else {
+    memoryTabMedia.set(tabId, items)
+  }
+}
+
+function updateTabBadgeCount(tabId, count) {
+  if (tabId == null || tabId < 0) return
+  chrome.action
+    .setBadgeText({ tabId, text: count > 0 ? String(Math.min(count, 99)) : '' })
+    .catch(() => {})
+  if (count > 0) {
+    chrome.action.setBadgeBackgroundColor({ tabId, color: '#0ea5e9' }).catch(() => {})
+  }
+}
+
+function addTabMediaItem(tabId, item) {
+  if (tabId == null || tabId < 0) return Promise.resolve()
+  return enqueueTabMediaOp(tabId, async () => {
+    const list = await getTabMediaList(tabId)
+    if (list.some((existing) => existing.url === item.url)) {
+      return
+    }
+    const next = [...list, item]
+    while (next.length > MAX_MEDIA_PER_TAB) {
+      next.shift()
+    }
+    await setTabMediaList(tabId, next)
+    updateTabBadgeCount(tabId, next.length)
+  })
+}
+
+function clearTabMedia(tabId) {
+  if (tabId == null || tabId < 0) return Promise.resolve()
+  return enqueueTabMediaOp(tabId, async () => {
+    await setTabMediaList(tabId, [])
+    updateTabBadgeCount(tabId, 0)
+  })
+}
+
 async function getConfig() {
-  const stored = await chrome.storage.sync.get(DEFAULT_CONFIG)
-  return { ...DEFAULT_CONFIG, ...stored }
+  const [syncStored, legacySync, localStored] = await Promise.all([
+    chrome.storage.sync.get(DEFAULT_SYNC_CONFIG),
+    chrome.storage.sync.get(['port', 'token']),
+    chrome.storage.local.get(DEFAULT_LOCAL_CONFIG),
+  ])
+
+  let port = localStored.port
+  let token = localStored.token
+
+  // One-time migration: move legacy local credentials out of chrome.storage.sync into local storage.
+  const hasLegacySyncCreds = legacySync.token !== undefined || legacySync.port !== undefined
+  if (hasLegacySyncCreds) {
+    const migrateLocal = {}
+    if (!token && typeof legacySync.token === 'string' && legacySync.token.trim()) {
+      token = legacySync.token.trim()
+      migrateLocal.token = token
+    }
+    if (
+      (!port || port === DEFAULT_LOCAL_CONFIG.port) &&
+      typeof legacySync.port === 'number' &&
+      legacySync.port >= 1024 &&
+      legacySync.port <= 65535
+    ) {
+      port = legacySync.port
+      migrateLocal.port = port
+    }
+    if (Object.keys(migrateLocal).length > 0) {
+      await chrome.storage.local.set(migrateLocal)
+    }
+    await chrome.storage.sync.remove(['token', 'port']).catch(() => {})
+  }
+
+  return {
+    ...DEFAULT_SYNC_CONFIG,
+    ...syncStored,
+    port: Number(port) || DEFAULT_LOCAL_CONFIG.port,
+    token: typeof token === 'string' ? token : '',
+  }
 }
 
 async function saveConfig(partial) {
-  await chrome.storage.sync.set(partial)
+  const syncPart = {}
+  const localPart = {}
+  for (const [k, v] of Object.entries(partial || {})) {
+    if (LOCAL_ONLY_KEYS.has(k)) {
+      localPart[k] = v
+    } else {
+      syncPart[k] = v
+    }
+  }
+  const ops = []
+  if (Object.keys(syncPart).length > 0) {
+    ops.push(chrome.storage.sync.set(syncPart))
+  }
+  if (Object.keys(localPart).length > 0) {
+    ops.push(chrome.storage.local.set(localPart))
+  }
+  if (ops.length > 0) {
+    await Promise.all(ops)
+  }
   return getConfig()
 }
 
@@ -121,7 +266,9 @@ async function pingDesktop(port) {
     const timer = setTimeout(() => ctrl.abort(), 1200)
     const resp = await fetch(`http://127.0.0.1:${port}/api/ping`, { signal: ctrl.signal })
     clearTimeout(timer)
-    return resp.ok
+    if (!resp.ok) return false
+    const data = await resp.json().catch(() => null)
+    return Boolean(data && data.app === 'VeloDown' && data.running === true)
   } catch {
     return false
   }
@@ -270,18 +417,6 @@ function detectMediaKind(urlStr, contentType) {
   return null
 }
 
-function updateTabBadge(tabId) {
-  if (tabId < 0) return
-  const map = tabMedia.get(tabId)
-  const count = map ? map.size : 0
-  chrome.action
-    .setBadgeText({ tabId, text: count > 0 ? String(Math.min(count, 99)) : '' })
-    .catch(() => {})
-  if (count > 0) {
-    chrome.action.setBadgeBackgroundColor({ tabId, color: '#0ea5e9' }).catch(() => {})
-  }
-}
-
 chrome.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
     if (details.tabId < 0) return
@@ -326,35 +461,23 @@ chrome.webRequest.onHeadersReceived.addListener(
 
     getConfig().then((cfg) => {
       if (!cfg.sniffMedia) return
-      let map = tabMedia.get(details.tabId)
-      if (!map) {
-        map = new Map()
-        tabMedia.set(details.tabId, map)
+      let label = ''
+      try {
+        const u = new URL(details.url)
+        label = decodeURIComponent(u.pathname.split('/').pop() || '') || u.hostname
+      } catch {
+        label = details.url.slice(0, 60)
       }
-      if (!map.has(details.url)) {
-        let label = ''
-        try {
-          const u = new URL(details.url)
-          label = decodeURIComponent(u.pathname.split('/').pop() || '') || u.hostname
-        } catch {
-          label = details.url.slice(0, 60)
-        }
-        map.set(details.url, {
-          url: details.url,
-          kind: media.kind,
-          ext: media.ext,
-          contentType,
-          size: Number.isFinite(contentLength) ? contentLength : -1,
-          label,
-          headers: capturedReqHeaders,
-          detectedAt: Date.now(),
-        })
-        if (map.size > 30) {
-          const oldest = map.keys().next().value
-          map.delete(oldest)
-        }
-        updateTabBadge(details.tabId)
-      }
+      void addTabMediaItem(details.tabId, {
+        url: details.url,
+        kind: media.kind,
+        ext: media.ext,
+        contentType,
+        size: Number.isFinite(contentLength) ? contentLength : -1,
+        label,
+        headers: capturedReqHeaders,
+        detectedAt: Date.now(),
+      })
     })
   },
   { urls: ['<all_urls>'] },
@@ -362,13 +485,12 @@ chrome.webRequest.onHeadersReceived.addListener(
 )
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  tabMedia.delete(tabId)
+  void clearTabMedia(tabId)
 })
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading' && changeInfo.url) {
-    tabMedia.delete(tabId)
-    updateTabBadge(tabId)
+    void clearTabMedia(tabId)
   }
 })
 
@@ -419,9 +541,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (msg.type === 'GET_POPUP_STATE') {
         const cfg = await getConfig()
         const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true })
-        const mediaList = activeTab?.id && tabMedia.has(activeTab.id)
-          ? Array.from(tabMedia.get(activeTab.id).values()).reverse()
-          : []
+        const rawMedia = activeTab?.id != null ? await getTabMediaList(activeTab.id) : []
+        const mediaList = [...rawMedia].reverse()
+        if (activeTab?.id != null) {
+          updateTabBadgeCount(activeTab.id, mediaList.length)
+        }
 
         let connected = false
         let authError = false
@@ -515,7 +639,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         const { port, token } = msg
         const alive = await pingDesktop(port)
         if (!alive) {
-          sendResponse({ ok: false, error: `无法连接到 127.0.0.1:${port}，请确认 VeloDown 正在运行` })
+          sendResponse({ ok: false, error: `无法连接到 VeloDown (127.0.0.1:${port})，请确认客户端正在运行且端口未被其他程序占用` })
           return
         }
         const resp = await fetch(`http://127.0.0.1:${port}/api/status`, {

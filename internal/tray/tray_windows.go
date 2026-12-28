@@ -169,6 +169,7 @@ func (t *Tray) UpdateTooltip(tip string) {
 	}
 	copyUTF16(nid.SzTip[:], tip)
 	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+	runtime.KeepAlive(&nid)
 }
 
 func (t *Tray) Stop() {
@@ -188,6 +189,7 @@ func (t *Tray) Stop() {
 			UID:    1,
 		}
 		procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+		runtime.KeepAlive(&nid)
 		procPostMessageW.Call(hwnd, wmClose, 0, 0)
 	}
 }
@@ -207,6 +209,8 @@ func (t *Tray) runLoop() {
 		ClassName: className,
 	}
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	runtime.KeepAlive(&wc)
+	runtime.KeepAlive(className)
 
 	hwnd, _, _ := procCreateWindowExW.Call(
 		0,
@@ -215,6 +219,8 @@ func (t *Tray) runLoop() {
 		0, 0, 0, 0, 0,
 		0, 0, hInst, 0,
 	)
+	runtime.KeepAlive(className)
+	runtime.KeepAlive(wndName)
 	if hwnd == 0 {
 		return
 	}
@@ -231,6 +237,7 @@ func (t *Tray) runLoop() {
 		32, 32,
 		lrLoadFromFile|lrDefaultSize,
 	)
+	runtime.KeepAlive(icoPtr)
 
 	t.mu.Lock()
 	t.hwnd = hwnd
@@ -247,18 +254,23 @@ func (t *Tray) runLoop() {
 	}
 	copyUTF16(nid.SzTip[:], "VeloDown 下载器 - 运行中")
 	procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+	runtime.KeepAlive(&nid)
 
 	var m msg
 	for {
 		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		runtime.KeepAlive(&m)
 		if int32(ret) <= 0 {
 			break
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		runtime.KeepAlive(&m)
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+		runtime.KeepAlive(&m)
 	}
 
 	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	runtime.KeepAlive(&nid)
 	if hIcon != 0 {
 		procDestroyIcon.Call(hIcon)
 	}
@@ -330,6 +342,7 @@ func showContextMenu(hwnd uintptr) {
 	addItem := func(id uintptr, label string) {
 		p, _ := syscall.UTF16PtrFromString(label)
 		procAppendMenuW.Call(hMenu, mfString, id, uintptr(unsafe.Pointer(p)))
+		runtime.KeepAlive(p)
 	}
 	addItem(cmdShowWindow, "打开 VeloDown 主界面")
 	addItem(cmdNewTask, "新建下载任务...")
@@ -341,6 +354,7 @@ func showContextMenu(hwnd uintptr) {
 
 	var pt point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	runtime.KeepAlive(&pt)
 	procSetForegroundWnd.Call(hwnd)
 	procTrackPopupMenu.Call(
 		hMenu,

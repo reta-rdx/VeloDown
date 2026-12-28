@@ -118,6 +118,7 @@ export interface Settings {
   stopSeedingOnComplete: boolean
   apiPort: number
   apiToken: string
+  allowedExtensionId?: string
   browserTakeoverMode: 'confirm' | 'silent'
   clipboardMonitor: boolean
   clipboardExtensions: string[]

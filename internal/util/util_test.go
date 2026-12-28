@@ -1,6 +1,7 @@
 package util
 
 import (
+	"path/filepath"
 	"testing"
 
 	"velodown/internal/model"
@@ -40,5 +41,27 @@ func TestDetectTaskType(t *testing.T) {
 	}
 	if DetectTaskType("https://example.com/file.zip", "application/zip", false) != model.TaskTypeHTTP {
 		t.Fatal("expected HTTP for zip")
+	}
+}
+
+func TestIsSafeSubPath(t *testing.T) {
+	base := t.TempDir()
+	if IsSafeSubPath(base, base) {
+		t.Fatal("base itself must not be considered a safe delete sub-path")
+	}
+	if IsSafeSubPath(base, filepath.Dir(base)) {
+		t.Fatal("parent dir must not be a safe sub-path")
+	}
+	if IsSafeSubPath(base, filepath.Join(base, "..", "other")) {
+		t.Fatal("traversal path must not be a safe sub-path")
+	}
+	if IsSafeSubPath(base, base+"-sibling") {
+		t.Fatal("prefix-matching sibling dir must not be a safe sub-path")
+	}
+	if !IsSafeSubPath(base, filepath.Join(base, "file.bin")) {
+		t.Fatal("direct child file must be a safe sub-path")
+	}
+	if !IsSafeSubPath(base, filepath.Join(base, "folder", "nested.bin")) {
+		t.Fatal("nested child file must be a safe sub-path")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/url"
 	"path"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -15,18 +16,23 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const cfUnicodeText = 13
+const (
+	cfUnicodeText    = 13
+	maxClipboardUTF16 = 16384
+)
 
 var (
-	user32                       = windows.NewLazySystemDLL("user32.dll")
-	kernel32                     = windows.NewLazySystemDLL("kernel32.dll")
-	procGetClipboardSeqNum       = user32.NewProc("GetClipboardSequenceNumber")
-	procOpenClipboard            = user32.NewProc("OpenClipboard")
-	procCloseClipboard           = user32.NewProc("CloseClipboard")
-	procGetClipboardData         = user32.NewProc("GetClipboardData")
-	procIsClipboardFormatAvail   = user32.NewProc("IsClipboardFormatAvailable")
-	procGlobalLock               = kernel32.NewProc("GlobalLock")
-	procGlobalUnlock             = kernel32.NewProc("GlobalUnlock")
+	user32                     = windows.NewLazySystemDLL("user32.dll")
+	kernel32                   = windows.NewLazySystemDLL("kernel32.dll")
+	procGetClipboardSeqNum     = user32.NewProc("GetClipboardSequenceNumber")
+	procOpenClipboard          = user32.NewProc("OpenClipboard")
+	procCloseClipboard         = user32.NewProc("CloseClipboard")
+	procGetClipboardData       = user32.NewProc("GetClipboardData")
+	procIsClipboardFormatAvail = user32.NewProc("IsClipboardFormatAvailable")
+	procGlobalLock             = kernel32.NewProc("GlobalLock")
+	procGlobalUnlock           = kernel32.NewProc("GlobalUnlock")
+	procGlobalSize             = kernel32.NewProc("GlobalSize")
+	procRtlMoveMemory          = kernel32.NewProc("RtlMoveMemory")
 )
 
 type Watcher struct {
@@ -180,25 +186,38 @@ func readClipboardText() (string, bool) {
 	if h == 0 {
 		return "", false
 	}
+
+	byteLen, _, _ := procGlobalSize.Call(h)
+	if byteLen < 2 {
+		return "", false
+	}
+	maxChars := int(byteLen / 2)
+	if maxChars > maxClipboardUTF16 {
+		maxChars = maxClipboardUTF16
+	}
+	if maxChars <= 0 {
+		return "", false
+	}
+
 	ptr, _, _ := procGlobalLock.Call(h)
 	if ptr == 0 {
 		return "", false
 	}
 	defer procGlobalUnlock.Call(h)
 
-	// Convert null-terminated UTF-16 string safely
-	text := utf16PtrToString((*uint16)(unsafe.Pointer(ptr)), 16384)
-	return text, true
-}
+	// Copy bounded UTF-16 bytes from the HGLOBAL block into a Go-owned slice via RtlMoveMemory,
+	// avoiding both out-of-bounds reads past GlobalSize and uintptr->unsafe.Pointer misuse.
+	buf := make([]uint16, maxChars)
+	procRtlMoveMemory.Call(
+		uintptr(unsafe.Pointer(&buf[0])),
+		ptr,
+		uintptr(maxChars*2),
+	)
+	runtime.KeepAlive(buf)
 
-func utf16PtrToString(p *uint16, maxChars int) string {
-	if p == nil {
-		return ""
-	}
-	slice := unsafe.Slice(p, maxChars)
 	n := 0
-	for n < maxChars && slice[n] != 0 {
+	for n < len(buf) && buf[n] != 0 {
 		n++
 	}
-	return syscall.UTF16ToString(slice[:n])
+	return syscall.UTF16ToString(buf[:n]), true
 }

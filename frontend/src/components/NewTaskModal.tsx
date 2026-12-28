@@ -44,7 +44,6 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
   const [saveDir, setSaveDir] = useState(settings.defaultSaveDir)
   const [connections, setConnections] = useState(settings.defaultConnections)
   const [speedLimitKB, setSpeedLimitKB] = useState(0)
-  const [headers, setHeaders] = useState<Record<string, string>>({})
   const [customHeadersText, setCustomHeadersText] = useState('')
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [autoStart, setAutoStart] = useState(true)
@@ -80,14 +79,24 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
       return
     }
     if (incomingPrompt) {
-      setTab('single')
       const req = incomingPrompt.request
+      if (req.torrentBase64) {
+        setTab('torrent')
+        setTorrentFile({
+          name: req.filename || 'download.torrent',
+          base64: req.torrentBase64,
+        })
+        setUrl('')
+        setFilename('')
+        setCustomHeadersText('')
+        return
+      }
+      setTab('single')
       setUrl(req.url || '')
       setFilename(req.filename || '')
       if (req.saveDir) setSaveDir(req.saveDir)
       if (req.connections && req.connections > 0) setConnections(req.connections)
       const hdrs = req.headers || {}
-      setHeaders(hdrs)
       setCustomHeadersText(
         Object.entries(hdrs)
           .map(([k, v]) => `${k}: ${v}`)
@@ -102,7 +111,6 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
     setTab('single')
     setUrl('')
     setFilename('')
-    setHeaders({})
     setCustomHeadersText('')
     setBatchText('')
     setBatchPreview([])
@@ -128,11 +136,10 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
 
   if (!open) return null
 
-  const parseHeadersText = (): Record<string, string> => {
-    const out: Record<string, string> = { ...headers }
-    if (!customHeadersText.trim()) return out
+  const parseHeadersText = (text = customHeadersText): Record<string, string> => {
     const parsed: Record<string, string> = {}
-    for (const line of customHeadersText.split('\n')) {
+    if (!text.trim()) return parsed
+    for (const line of text.split('\n')) {
       const idx = line.indexOf(':')
       if (idx > 0) {
         const k = line.slice(0, idx).trim()
@@ -142,6 +149,8 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
     }
     return parsed
   }
+
+  const parsedHeaderCount = Object.keys(parseHeadersText()).length
 
   const runProbe = async (targetUrl = url, hdrs = parseHeadersText()) => {
     const trimmed = targetUrl.trim()
@@ -468,7 +477,7 @@ export const NewTaskModal: React.FC<NewTaskModalProps> = ({
               >
                 <Globe className="w-3.5 h-3.5" />
                 {showAdvanced ? '隐藏自定义请求头 / Cookie' : '展开请求头 / Cookie 透传'}
-                {Object.keys(headers).length > 0 && ` (已携带 ${Object.keys(headers).length} 项)`}
+                {parsedHeaderCount > 0 && ` (已携带 ${parsedHeaderCount} 项)`}
               </button>
               {showAdvanced && (
                 <textarea

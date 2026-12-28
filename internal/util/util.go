@@ -196,6 +196,29 @@ func pathExists(p string) bool {
 	return err == nil
 }
 
+// IsSafeSubPath returns true iff targetPath resolves strictly inside baseDir
+// (never empty, never equal to baseDir, never escaping via "..", never on another volume).
+func IsSafeSubPath(baseDir, targetPath string) bool {
+	baseDir = strings.TrimSpace(baseDir)
+	targetPath = strings.TrimSpace(targetPath)
+	if baseDir == "" || targetPath == "" {
+		return false
+	}
+	absBase, err1 := filepath.Abs(filepath.Clean(baseDir))
+	absTarget, err2 := filepath.Abs(filepath.Clean(targetPath))
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
 // DetectTaskType inspects URL, MIME type, or torrent payload to classify the download engine.
 func DetectTaskType(rawURL, mimeType string, hasTorrentData bool) model.TaskType {
 	if hasTorrentData {

@@ -1,7 +1,5 @@
-const DEFAULTS = {
+const SYNC_DEFAULTS = {
   enabled: true,
-  port: 16888,
-  token: '',
   takeoverMode: 'inherit',
   minSizeMB: 1,
   includeExts: '',
@@ -9,6 +7,11 @@ const DEFAULTS = {
   excludeDomains: '',
   sniffMedia: true,
   autoWake: true,
+}
+
+const LOCAL_DEFAULTS = {
+  port: 16888,
+  token: '',
 }
 
 const $ = (id) => document.getElementById(id)
@@ -22,23 +25,55 @@ function showStatus(msg, ok = true) {
 
 async function load() {
   $('extId').textContent = chrome.runtime.id
-  const cfg = await chrome.storage.sync.get(DEFAULTS)
-  $('port').value = cfg.port
-  $('token').value = cfg.token
-  $('enabled').checked = cfg.enabled
-  $('sniffMedia').checked = cfg.sniffMedia
-  $('autoWake').checked = cfg.autoWake
-  $('takeoverMode').value = cfg.takeoverMode
-  $('minSizeMB').value = cfg.minSizeMB
-  $('includeExts').value = cfg.includeExts
-  $('excludeExts').value = cfg.excludeExts
-  $('excludeDomains').value = cfg.excludeDomains
+  const [syncCfg, legacySync, localCfg] = await Promise.all([
+    chrome.storage.sync.get(SYNC_DEFAULTS),
+    chrome.storage.sync.get(['port', 'token']),
+    chrome.storage.local.get(LOCAL_DEFAULTS),
+  ])
+
+  let port = localCfg.port
+  let token = localCfg.token
+
+  // Migrate legacy sync-stored port/token to machine-local storage
+  if (legacySync.token !== undefined || legacySync.port !== undefined) {
+    const migrateLocal = {}
+    if (!token && typeof legacySync.token === 'string' && legacySync.token.trim()) {
+      token = legacySync.token.trim()
+      migrateLocal.token = token
+    }
+    if (
+      (!port || port === LOCAL_DEFAULTS.port) &&
+      typeof legacySync.port === 'number' &&
+      legacySync.port >= 1024 &&
+      legacySync.port <= 65535
+    ) {
+      port = legacySync.port
+      migrateLocal.port = port
+    }
+    if (Object.keys(migrateLocal).length > 0) {
+      await chrome.storage.local.set(migrateLocal)
+    }
+    await chrome.storage.sync.remove(['token', 'port']).catch(() => {})
+  }
+
+  $('port').value = Number(port) || LOCAL_DEFAULTS.port
+  $('token').value = typeof token === 'string' ? token : ''
+  $('enabled').checked = syncCfg.enabled
+  $('sniffMedia').checked = syncCfg.sniffMedia
+  $('autoWake').checked = syncCfg.autoWake
+  $('takeoverMode').value = syncCfg.takeoverMode
+  $('minSizeMB').value = syncCfg.minSizeMB
+  $('includeExts').value = syncCfg.includeExts
+  $('excludeExts').value = syncCfg.excludeExts
+  $('excludeDomains').value = syncCfg.excludeDomains
 }
 
 async function save() {
-  const next = {
-    port: Number($('port').value) || 16888,
+  const localNext = {
+    port: Number($('port').value) || LOCAL_DEFAULTS.port,
     token: $('token').value.trim(),
+  }
+  const syncNext = {
     enabled: $('enabled').checked,
     sniffMedia: $('sniffMedia').checked,
     autoWake: $('autoWake').checked,
@@ -48,8 +83,12 @@ async function save() {
     excludeExts: $('excludeExts').value.trim(),
     excludeDomains: $('excludeDomains').value.trim(),
   }
-  await chrome.storage.sync.set(next)
-  showStatus('设置已保存并立即生效！', true)
+  await Promise.all([
+    chrome.storage.local.set(localNext),
+    chrome.storage.sync.set(syncNext),
+    chrome.storage.sync.remove(['token', 'port']).catch(() => {}),
+  ])
+  showStatus('设置已保存并立即生效！（Token 与端口仅保存在本机，不上传云端）', true)
 }
 
 $('btnSave').onclick = save

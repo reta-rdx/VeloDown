@@ -29,8 +29,9 @@ interface WailsAppBindings {
   EmptyTrash(deleteFiles: boolean): Promise<void>
   SelectDirectory(defaultDir: string): Promise<string>
   SelectTorrentFile(): Promise<{ name: string; path: string; base64: string } | null>
-  OpenFile(filePath: string): Promise<void>
-  RevealFile(filePath: string): Promise<void>
+  OpenFile(taskID: string): Promise<void>
+  RevealFile(taskID: string): Promise<void>
+  FlushStartupArgs?(): Promise<void>
   InstallNativeHost(extensionID: string): Promise<string>
   GetSystemInfo(): Promise<SystemInfo>
   QuitApp(): Promise<void>
@@ -85,8 +86,9 @@ export const backend = {
   emptyTrash: (deleteFiles: boolean) => getApp().EmptyTrash(deleteFiles),
   selectDirectory: (defaultDir: string) => getApp().SelectDirectory(defaultDir),
   selectTorrentFile: () => getApp().SelectTorrentFile(),
-  openFile: (filePath: string) => getApp().OpenFile(filePath),
-  revealFile: (filePath: string) => getApp().RevealFile(filePath),
+  openFile: (taskID: string) => getApp().OpenFile(taskID),
+  revealFile: (taskID: string) => getApp().RevealFile(taskID),
+  flushStartupArgs: () => getApp().FlushStartupArgs?.() ?? Promise.resolve(),
   installNativeHost: (extensionID: string) => getApp().InstallNativeHost(extensionID),
   getSystemInfo: () => getApp().GetSystemInfo(),
   quitApp: () => getApp().QuitApp(),

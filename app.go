@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
@@ -20,7 +23,10 @@ import (
 	"velodown/internal/util"
 )
 
-const AppVersion = "1.0.0"
+const (
+	AppVersion         = "1.0.0"
+	maxCLITorrentBytes = 16 * 1024 * 1024
+)
 
 type App struct {
 	ctx        context.Context
@@ -30,10 +36,80 @@ type App struct {
 	clipCancel context.CancelFunc
 	sysTray    *tray.Tray
 	quitting   atomic.Bool
+
+	cliMu      sync.Mutex
+	pendingCLI []string
 }
 
-func NewApp() *App {
-	return &App{}
+func NewApp(startupArgs ...[]string) *App {
+	a := &App{}
+	if len(startupArgs) > 0 && len(startupArgs[0]) > 1 {
+		a.pendingCLI = filterCLIArgs(startupArgs[0][1:])
+	}
+	return a
+}
+
+func filterCLIArgs(rawArgs []string) []string {
+	var valid []string
+	for _, raw := range rawArgs {
+		arg := strings.TrimSpace(raw)
+		if arg == "" || strings.HasPrefix(arg, "-") {
+			continue
+		}
+		lower := strings.ToLower(arg)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			if u, err := url.Parse(arg); err == nil && u.Host != "" {
+				valid = append(valid, arg)
+			}
+			continue
+		}
+		if strings.HasPrefix(lower, "magnet:") {
+			valid = append(valid, arg)
+			continue
+		}
+		if strings.HasSuffix(lower, ".torrent") {
+			if st, err := os.Stat(arg); err == nil && !st.IsDir() {
+				valid = append(valid, arg)
+			}
+		}
+	}
+	return valid
+}
+
+func (a *App) handleCLIArgs(args []string) {
+	if a.mgr == nil || len(args) == 0 {
+		return
+	}
+	var urls []string
+	for _, arg := range args {
+		lower := strings.ToLower(arg)
+		if strings.HasSuffix(lower, ".torrent") && !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+			st, err := os.Stat(arg)
+			if err != nil || st.IsDir() || st.Size() <= 0 || st.Size() > maxCLITorrentBytes {
+				continue
+			}
+			raw, err := os.ReadFile(arg)
+			if err != nil {
+				continue
+			}
+			a.mgr.EmitIncomingPrompt(model.AddTaskRequest{
+				TorrentBase64: base64.StdEncoding.EncodeToString(raw),
+				Filename:      filepath.Base(arg),
+				Type:          model.TaskTypeBT,
+				Source:        "cli",
+			}, "cli")
+			continue
+		}
+		urls = append(urls, arg)
+	}
+	if len(urls) == 1 {
+		a.mgr.EmitIncomingPrompt(model.AddTaskRequest{
+			URL:    urls[0],
+			Source: "cli",
+		}, "cli")
+	} else if len(urls) > 1 && a.ctx != nil {
+		wailsruntime.EventsEmit(a.ctx, "clipboard:batch", urls)
+	}
 }
 
 func (a *App) startup(ctx context.Context) {
@@ -61,20 +137,23 @@ func (a *App) startup(ctx context.Context) {
 
 	mgr.SetHandlers(manager.EventHandlers{
 		OnTaskAdded: func(task *model.Task) {
-			wailsruntime.EventsEmit(a.ctx, "task:added", task)
-			a.apiSrv.BroadcastEvent("task_added", task)
+			safe := task.RedactedClone()
+			wailsruntime.EventsEmit(a.ctx, "task:added", safe)
+			a.apiSrv.BroadcastEvent("task_added", safe)
 		},
 		OnTaskUpdated: func(task *model.Task) {
-			wailsruntime.EventsEmit(a.ctx, "task:updated", task)
-			a.apiSrv.BroadcastEvent("task_updated", task)
+			safe := task.RedactedClone()
+			wailsruntime.EventsEmit(a.ctx, "task:updated", safe)
+			a.apiSrv.BroadcastEvent("task_updated", safe)
 		},
 		OnTaskRemoved: func(id string) {
 			wailsruntime.EventsEmit(a.ctx, "task:removed", id)
 			a.apiSrv.BroadcastEvent("task_removed", map[string]string{"id": id})
 		},
 		OnTaskCompleted: func(task *model.Task) {
-			wailsruntime.EventsEmit(a.ctx, "task:completed", task)
-			a.apiSrv.BroadcastEvent("task_completed", task)
+			safe := task.RedactedClone()
+			wailsruntime.EventsEmit(a.ctx, "task:completed", safe)
+			a.apiSrv.BroadcastEvent("task_completed", safe)
 		},
 		OnStats: func(stats model.GlobalStats) {
 			wailsruntime.EventsEmit(a.ctx, "stats:update", stats)
@@ -168,18 +247,27 @@ func (a *App) shutdown(ctx context.Context) {
 func (a *App) onSecondInstance(data optionsSecondInstance) {
 	a.ShowWindow()
 	if len(data.Args) > 1 {
-		arg := data.Args[1]
-		if arg != "" {
-			a.mgr.EmitIncomingPrompt(model.AddTaskRequest{
-				URL:    arg,
-				Source: "cli",
-			}, "cli")
+		valid := filterCLIArgs(data.Args[1:])
+		if len(valid) > 0 {
+			a.handleCLIArgs(valid)
 		}
 	}
 }
 
 type optionsSecondInstance struct {
 	Args []string
+}
+
+// FlushStartupArgs dispatches any valid URL or .torrent file passed on cold start
+// once the frontend has mounted and subscribed to Wails runtime events.
+func (a *App) FlushStartupArgs() {
+	a.cliMu.Lock()
+	args := a.pendingCLI
+	a.pendingCLI = nil
+	a.cliMu.Unlock()
+	if len(args) > 0 {
+		a.handleCLIArgs(args)
+	}
 }
 
 func (a *App) ShowWindow() {
@@ -202,7 +290,12 @@ func (a *App) QuitApp() {
 // --- Frontend Wails Bindings ---
 
 func (a *App) ListTasks() []*model.Task {
-	return a.mgr.ListTasks()
+	tasks := a.mgr.ListTasks()
+	out := make([]*model.Task, 0, len(tasks))
+	for _, t := range tasks {
+		out = append(out, t.RedactedClone())
+	}
+	return out
 }
 
 func (a *App) GetStats() model.GlobalStats {
@@ -228,11 +321,23 @@ func (a *App) ProbeURL(rawURL string, headers map[string]string) (*model.ProbeRe
 }
 
 func (a *App) AddTask(req model.AddTaskRequest) (*model.Task, error) {
-	return a.mgr.AddTask(req)
+	t, err := a.mgr.AddTask(req)
+	if err != nil {
+		return nil, err
+	}
+	return t.RedactedClone(), nil
 }
 
 func (a *App) AddBatchURLs(rawText, saveDir string, connections int) ([]*model.Task, error) {
-	return a.mgr.AddBatch(rawText, saveDir, connections)
+	tasks, err := a.mgr.AddBatch(rawText, saveDir, connections)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*model.Task, 0, len(tasks))
+	for _, t := range tasks {
+		out = append(out, t.RedactedClone())
+	}
+	return out, nil
 }
 
 func (a *App) ExpandBatchPreview(rawText string) []string {
@@ -311,16 +416,71 @@ func (a *App) SelectTorrentFile() (map[string]string, error) {
 	}, nil
 }
 
-func (a *App) OpenFile(filePath string) error {
-	return tray.OpenPath(filePath)
+// OpenFile opens a completed task's downloaded file after verifying task ownership,
+// saveDir path containment, and warning before running high-risk executable extensions.
+func (a *App) OpenFile(taskID string) error {
+	task := a.mgr.GetTask(taskID)
+	if task == nil {
+		return fmt.Errorf("未找到对应的下载任务")
+	}
+	if task.Status != model.StatusCompleted {
+		return fmt.Errorf("任务尚未完成，无法直接打开")
+	}
+	target := task.FilePath
+	if !util.IsSafeSubPath(task.SaveDir, target) {
+		return fmt.Errorf("文件路径超出下载目录边界，已阻止打开")
+	}
+	if tray.IsHighRiskExecutable(target) {
+		if a.ctx != nil {
+			choice, err := wailsruntime.MessageDialog(a.ctx, wailsruntime.MessageDialogOptions{
+				Type:          wailsruntime.WarningDialog,
+				Title:         "安全提醒：即将运行可执行文件",
+				Message:       fmt.Sprintf("文件「%s」属于可执行程序或脚本，直接运行可能存在安全风险。\n\n选择「是」继续运行，选择「否」改为在资源管理器中定位该文件。", filepath.Base(target)),
+				Buttons:       []string{"是", "否"},
+				DefaultButton: "否",
+				CancelButton:  "否",
+			})
+			if err != nil || choice != "是" {
+				return tray.RevealInExplorer(target)
+			}
+		} else {
+			return tray.RevealInExplorer(target)
+		}
+	}
+	return tray.OpenPath(target)
 }
 
-func (a *App) RevealFile(filePath string) error {
-	return tray.RevealInExplorer(filePath)
+// RevealFile opens Windows Explorer on a task's downloaded file or its save directory.
+func (a *App) RevealFile(taskID string) error {
+	task := a.mgr.GetTask(taskID)
+	if task == nil {
+		return fmt.Errorf("未找到对应的下载任务")
+	}
+	if task.FilePath != "" && util.IsSafeSubPath(task.SaveDir, task.FilePath) {
+		return tray.RevealInExplorer(task.FilePath)
+	}
+	if task.SaveDir != "" {
+		return tray.RevealInExplorer(task.SaveDir)
+	}
+	return fmt.Errorf("任务保存路径不可用")
 }
 
 func (a *App) InstallNativeHost(extensionID string) (string, error) {
-	return tray.InstallNativeHost(a.mgr.DataDir(), extensionID)
+	normID, err := tray.NormalizeExtensionID(extensionID)
+	if err != nil {
+		return "", err
+	}
+	manifestPath, err := tray.InstallNativeHost(a.mgr.DataDir(), normID)
+	if err != nil {
+		return "", err
+	}
+	// Pin local API CORS/WebSocket Origin allowlist to this registered extension ID.
+	s := a.mgr.GetSettings()
+	if !strings.EqualFold(s.AllowedExtensionID, normID) {
+		s.AllowedExtensionID = normID
+		_, _ = a.mgr.UpdateSettings(s)
+	}
+	return manifestPath, nil
 }
 
 func (a *App) GetSystemInfo() model.SystemInfo {

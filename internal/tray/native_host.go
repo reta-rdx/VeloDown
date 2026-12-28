@@ -8,12 +8,24 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"golang.org/x/sys/windows/registry"
 )
 
 const NativeHostName = "com.velodown.host"
+
+var (
+	chromeExtensionIDRe = regexp.MustCompile(`^[a-p]{32}$`)
+	highRiskExts        = map[string]bool{
+		".exe": true, ".msi": true, ".msp": true, ".bat": true, ".cmd": true,
+		".com": true, ".ps1": true, ".vbs": true, ".vbe": true, ".js": true,
+		".jse": true, ".wsf": true, ".wsh": true, ".scr": true, ".pif": true,
+		".lnk": true, ".hta": true, ".reg": true, ".dll": true, ".cpl": true,
+		".jar": true,
+	}
+)
 
 type NativeHostManifest struct {
 	Name           string   `json:"name"`
@@ -28,6 +40,27 @@ func nativeHostRegPaths() []string {
 		`Software\Google\Chrome\NativeMessagingHosts\` + NativeHostName,
 		`Software\Microsoft\Edge\NativeMessagingHosts\` + NativeHostName,
 	}
+}
+
+// NormalizeExtensionID validates and normalizes a Chrome/Edge extension ID (32 lowercase a-p chars).
+func NormalizeExtensionID(raw string) (string, error) {
+	id := strings.TrimSpace(raw)
+	if id == "" {
+		return "", fmt.Errorf("请先输入 Chrome/Edge 扩展程序 ID（在 chrome://extensions 页面可一键复制）")
+	}
+	lower := strings.ToLower(id)
+	lower = strings.TrimPrefix(lower, "chrome-extension://")
+	lower = strings.Trim(lower, "/")
+	if !chromeExtensionIDRe.MatchString(lower) {
+		return "", fmt.Errorf("扩展程序 ID 格式无效：应为 32 位小写字母（a-p），当前为 %q", id)
+	}
+	return lower, nil
+}
+
+// IsHighRiskExecutable reports whether targetPath has a Windows executable or script extension.
+func IsHighRiskExecutable(targetPath string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(targetPath)))
+	return highRiskExts[ext]
 }
 
 // FindNativeHostBinary locates velodown-native-host.exe next to the running binary or in build/bin.
@@ -79,9 +112,9 @@ func IsNativeHostInstalled(dataDir string) bool {
 
 // InstallNativeHost writes the Chrome/Edge Native Messaging manifest and registers it in HKCU (no admin required).
 func InstallNativeHost(dataDir, extensionID string) (string, error) {
-	extensionID = strings.TrimSpace(extensionID)
-	if extensionID == "" {
-		return "", fmt.Errorf("请先输入 Chrome/Edge 扩展程序 ID（在 chrome://extensions 页面可一键复制）")
+	normID, err := NormalizeExtensionID(extensionID)
+	if err != nil {
+		return "", err
 	}
 
 	hostBin := FindNativeHostBinary()
@@ -89,13 +122,7 @@ func InstallNativeHost(dataDir, extensionID string) (string, error) {
 		return "", fmt.Errorf("未找到 velodown-native-host.exe，请先完成项目构建")
 	}
 
-	origin := extensionID
-	if !strings.HasPrefix(origin, "chrome-extension://") {
-		origin = "chrome-extension://" + strings.Trim(origin, "/") + "/"
-	}
-	if !strings.HasSuffix(origin, "/") {
-		origin += "/"
-	}
+	origin := "chrome-extension://" + normID + "/"
 
 	manifest := NativeHostManifest{
 		Name:           NativeHostName,

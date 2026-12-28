@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -28,23 +31,54 @@ type Server struct {
 	wsConns map[*websocket.Conn]struct{}
 }
 
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
-		origin := r.Header.Get("Origin")
-		if origin == "" {
-			return true
+func isAllowedOrigin(origin, allowedExtID string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		h := strings.ToLower(u.Hostname())
+		return h == "127.0.0.1" || h == "localhost"
+	case "chrome-extension", "extension", "moz-extension":
+		extHost := strings.ToLower(strings.TrimSpace(u.Host))
+		if extHost == "" {
+			return false
 		}
-		return isAllowedOrigin(origin)
-	},
+		if allowedExtID != "" {
+			return strings.EqualFold(extHost, allowedExtID)
+		}
+		return true
+	default:
+		return false
+	}
 }
 
-func isAllowedOrigin(origin string) bool {
-	lower := strings.ToLower(origin)
-	return strings.HasPrefix(lower, "chrome-extension://") ||
-		strings.HasPrefix(lower, "extension://") ||
-		strings.HasPrefix(lower, "moz-extension://") ||
-		strings.HasPrefix(lower, "http://127.0.0.1") ||
-		strings.HasPrefix(lower, "http://localhost")
+func isAllowedAPIURL(rawURL string) bool {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		return u.Host != ""
+	case "magnet":
+		return true
+	default:
+		return false
+	}
+}
+
+func redactTasks(tasks []*model.Task) []*model.Task {
+	out := make([]*model.Task, 0, len(tasks))
+	for _, t := range tasks {
+		out = append(out, t.RedactedClone())
+	}
+	return out
 }
 
 func New(mgr *manager.Manager, bringToFront func()) *Server {
@@ -52,6 +86,49 @@ func New(mgr *manager.Manager, bringToFront func()) *Server {
 		mgr:          mgr,
 		bringToFront: bringToFront,
 		wsConns:      make(map[*websocket.Conn]struct{}),
+	}
+}
+
+func (s *Server) allowedExtensionID() string {
+	if s.mgr == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(s.mgr.GetSettings().AllowedExtensionID); id != "" {
+		return strings.ToLower(id)
+	}
+	// Fallback: inspect registered Native Messaging manifest if present
+	manifestPath := filepath.Join(s.mgr.DataDir(), "com.velodown.host.json")
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return ""
+	}
+	var m struct {
+		AllowedOrigins []string `json:"allowed_origins"`
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		return ""
+	}
+	for _, orig := range m.AllowedOrigins {
+		if u, err := url.Parse(orig); err == nil && u.Host != "" {
+			return strings.ToLower(u.Host)
+		}
+	}
+	return ""
+}
+
+func (s *Server) checkOrigin(origin string) bool {
+	return isAllowedOrigin(origin, s.allowedExtensionID())
+}
+
+func (s *Server) wsUpgrader() websocket.Upgrader {
+	return websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool {
+			origin := r.Header.Get("Origin")
+			if origin == "" {
+				return true
+			}
+			return s.checkOrigin(origin)
+		},
 	}
 }
 
@@ -117,6 +194,9 @@ func (s *Server) Stop() {
 }
 
 func (s *Server) BroadcastEvent(eventType string, payload any) {
+	if task, ok := payload.(*model.Task); ok {
+		payload = task.RedactedClone()
+	}
 	msg, err := json.Marshal(map[string]any{
 		"type": eventType,
 		"data": payload,
@@ -138,7 +218,13 @@ func (s *Server) BroadcastEvent(eventType string, payload any) {
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if origin != "" && isAllowedOrigin(origin) {
+		if origin != "" {
+			if !s.checkOrigin(origin) {
+				writeJSON(w, http.StatusForbidden, map[string]any{
+					"error": "origin not allowed",
+				})
+				return
+			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 		}
@@ -191,7 +277,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	var active []*model.Task
 	for _, t := range tasks {
 		if t.Status == model.StatusActive || t.Status == model.StatusQueued || t.Status == model.StatusMerging || t.Status == model.StatusSeeding {
-			active = append(active, t)
+			active = append(active, t.RedactedClone())
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -206,13 +292,22 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, map[string]any{
-			"tasks": s.mgr.ListTasks(),
+			"tasks": redactTasks(s.mgr.ListTasks()),
 		})
 	case http.MethodPost:
 		var req model.AddTaskRequest
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024*1024)).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
+		}
+		if req.TorrentBase64 == "" && !isAllowedAPIURL(req.URL) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "only http, https, or magnet URLs are allowed"})
+			return
+		}
+		// Lock local HTTP API created tasks to configured DefaultSaveDir (and auto-categorization).
+		req.SaveDir = ""
+		if req.Source == "" {
+			req.Source = "api"
 		}
 		task, err := s.mgr.AddTask(req)
 		if err != nil {
@@ -221,7 +316,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"accepted": true,
-			"task":     task,
+			"task":     task.RedactedClone(),
 		})
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -261,7 +356,7 @@ func (s *Server) handleTaskAction(w http.ResponseWriter, r *http.Request) {
 
 type takeoverPayload struct {
 	model.AddTaskRequest
-	Mode string `json:"mode,omitempty"` // optional override: "confirm" | "silent"
+	Mode string `json:"mode,omitempty"` // optional: "confirm" can tighten a desktop "silent" policy, never vice versa
 }
 
 func (s *Server) handleTakeover(w http.ResponseWriter, r *http.Request) {
@@ -278,13 +373,23 @@ func (s *Server) handleTakeover(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "url is required"})
 		return
 	}
+	if payload.TorrentBase64 == "" && !isAllowedAPIURL(payload.URL) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "only http, https, or magnet URLs are allowed"})
+		return
+	}
 	if payload.Source == "" {
 		payload.Source = "browser"
 	}
 
-	mode := payload.Mode
-	if mode != "confirm" && mode != "silent" {
-		mode = s.mgr.GetSettings().BrowserTakeoverMode
+	// Never trust caller-supplied saveDir over the local API.
+	payload.SaveDir = ""
+
+	// Enforce desktop takeover policy: when desktop is in "confirm" mode, external callers
+	// cannot downgrade it to "silent".
+	desktopMode := s.mgr.GetSettings().BrowserTakeoverMode
+	mode := desktopMode
+	if desktopMode == "silent" && payload.Mode == "confirm" {
+		mode = "confirm"
 	}
 
 	if mode == "confirm" {
@@ -308,7 +413,7 @@ func (s *Server) handleTakeover(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"accepted": true,
 		"mode":     "silent",
-		"task":     task,
+		"task":     task.RedactedClone(),
 	})
 }
 
@@ -342,7 +447,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	conn, err := upgrader.Upgrade(w, r, nil)
+	up := s.wsUpgrader()
+	conn, err := up.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}

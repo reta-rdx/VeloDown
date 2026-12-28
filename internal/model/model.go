@@ -1,6 +1,9 @@
 package model
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 type TaskType string
 
@@ -143,6 +146,42 @@ func (t *Task) Clone() *Task {
 	return &cp
 }
 
+// IsSensitiveHeader reports whether a header name carries credentials or session secrets.
+func IsSensitiveHeader(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token":
+		return true
+	default:
+		return false
+	}
+}
+
+// RedactedClone returns a deep copy of Task with sensitive header values masked.
+func (t *Task) RedactedClone() *Task {
+	cp := t.Clone()
+	if cp == nil || len(cp.Headers) == 0 {
+		return cp
+	}
+	for k := range cp.Headers {
+		if IsSensitiveHeader(k) {
+			cp.Headers[k] = "[redacted]"
+		}
+	}
+	return cp
+}
+
+// StripSensitiveHeaders removes sensitive credential headers in place (e.g. after completion).
+func (t *Task) StripSensitiveHeaders() {
+	if t == nil || len(t.Headers) == 0 {
+		return
+	}
+	for k := range t.Headers {
+		if IsSensitiveHeader(k) {
+			delete(t.Headers, k)
+		}
+	}
+}
+
 type AddTaskRequest struct {
 	URL           string            `json:"url"`
 	TorrentBase64 string            `json:"torrentBase64,omitempty"`
@@ -182,6 +221,7 @@ type Settings struct {
 	StopSeedingOnComplete bool     `json:"stopSeedingOnComplete"`
 	APIPort               int      `json:"apiPort"`
 	APIToken              string   `json:"apiToken"`
+	AllowedExtensionID    string   `json:"allowedExtensionId,omitempty"`
 	BrowserTakeoverMode   string   `json:"browserTakeoverMode"` // "confirm" | "silent"
 	ClipboardMonitor      bool     `json:"clipboardMonitor"`
 	ClipboardExtensions   []string `json:"clipboardExtensions"`

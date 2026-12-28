@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   CheckCircle2,
   Download,
@@ -54,6 +54,32 @@ const DEFAULT_SETTINGS: Settings = {
   soundOnComplete: true,
 }
 
+function playCompletionChime() {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!AudioCtx) return
+    const ctx = new AudioCtx()
+    const now = ctx.currentTime
+    const notes = [880, 1174.66] // A5 -> D6 soft chime
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(freq, now + idx * 0.11)
+      gain.gain.setValueAtTime(0.001, now + idx * 0.11)
+      gain.gain.exponentialRampToValueAtTime(0.1, now + idx * 0.11 + 0.02)
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.11 + 0.24)
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.start(now + idx * 0.11)
+      osc.stop(now + idx * 0.11 + 0.26)
+    })
+    setTimeout(() => {
+      void ctx.close().catch(() => {})
+    }, 600)
+  } catch {}
+}
+
 export default function App() {
   const [nav, setNav] = useState<NavSection>('all')
   const [tasks, setTasks] = useState<Task[]>([])
@@ -76,6 +102,11 @@ export default function App() {
   const [incomingPrompt, setIncomingPrompt] = useState<IncomingPrompt | null>(null)
   const [batchDraft, setBatchDraft] = useState('')
   const [torrentDraft, setTorrentDraft] = useState<{ name: string; base64: string } | null>(null)
+
+  const soundOnCompleteRef = useRef(settings.soundOnComplete)
+  useEffect(() => {
+    soundOnCompleteRef.current = settings.soundOnComplete
+  }, [settings.soundOnComplete])
 
   const pushToast = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = Date.now() + Math.random()
@@ -130,6 +161,9 @@ export default function App() {
       }),
       backend.onEvent('task:completed', (task: Task) => {
         pushToast(`下载完成：${task.filename}`, 'success')
+        if (soundOnCompleteRef.current) {
+          playCompletionChime()
+        }
       }),
       backend.onEvent('stats:update', (next: GlobalStats) => {
         setStats(next)
@@ -156,6 +190,9 @@ export default function App() {
         setModalOpen(true)
       }),
     ]
+
+    // Dispatch any valid URL / .torrent argument passed at cold startup once listeners are ready.
+    void backend.flushStartupArgs()
 
     return () => {
       unsubs.forEach((fn) => fn())
@@ -479,11 +516,11 @@ export default function App() {
                   onTrash={(id) => void backend.trashTask(id)}
                   onRestore={(id) => void backend.restoreTask(id)}
                   onDelete={(id, del) => void backend.deleteTask(id, del)}
-                  onOpenFile={(p) =>
-                    void backend.openFile(p).catch((e) => pushToast(`无法打开文件：${e}`, 'error'))
+                  onOpenFile={(id) =>
+                    void backend.openFile(id).catch((e) => pushToast(`无法打开文件：${e}`, 'error'))
                   }
-                  onRevealFile={(p) =>
-                    void backend.revealFile(p).catch((e) => pushToast(`无法定位目录：${e}`, 'error'))
+                  onRevealFile={(id) =>
+                    void backend.revealFile(id).catch((e) => pushToast(`无法定位目录：${e}`, 'error'))
                   }
                   onCopyURL={(u) => {
                     navigator.clipboard.writeText(u).then(() => pushToast('已复制原始下载链接', 'success'))

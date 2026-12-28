@@ -45,8 +45,8 @@ interface TaskCardProps {
   onTrash: (id: string) => void
   onRestore: (id: string) => void
   onDelete: (id: string, deleteFiles: boolean) => void
-  onOpenFile: (filePath: string) => void
-  onRevealFile: (filePath: string) => void
+  onOpenFile: (taskID: string) => void
+  onRevealFile: (taskID: string) => void
   onCopyURL: (url: string) => void
 }
 
@@ -292,7 +292,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
 
                 {task.status === 'completed' && task.filePath && (
                   <button
-                    onClick={() => onOpenFile(task.filePath)}
+                    onClick={() => onOpenFile(task.id)}
                     title="打开文件"
                     className="p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:text-emerald-500 hover:bg-emerald-500/10 transition-colors"
                   >
@@ -301,7 +301,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
                 )}
 
                 <button
-                  onClick={() => onRevealFile(task.filePath || task.saveDir)}
+                  onClick={() => onRevealFile(task.id)}
                   title="在资源管理器中显示"
                   className="p-2 rounded-xl text-slate-500 hover:text-sky-500 hover:bg-sky-500/10 transition-colors"
                 >

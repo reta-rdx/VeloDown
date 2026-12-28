@@ -56,8 +56,18 @@ func pingDesktop(port int) bool {
 	if err != nil {
 		return false
 	}
-	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var payload struct {
+		App     string `json:"app"`
+		Running bool   `json:"running"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&payload); err != nil {
+		return false
+	}
+	return payload.App == "VeloDown" && payload.Running
 }
 
 func readNativeMessage() ([]byte, error) {

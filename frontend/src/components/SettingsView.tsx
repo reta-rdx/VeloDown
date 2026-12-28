@@ -288,6 +288,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onSaved, o
             />
             <span>点击关闭按钮时最小化到系统托盘后台保活</span>
           </label>
+
+          <label className="flex items-center gap-2.5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={form.soundOnComplete}
+              onChange={(e) => setForm((f) => ({ ...f, soundOnComplete: e.target.checked }))}
+              className="accent-sky-500"
+            />
+            <span>下载完成时播放提示音</span>
+          </label>
         </div>
       </section>
 

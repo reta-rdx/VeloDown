@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,6 +44,7 @@ type Config struct {
 	DataDir               string
 	DownloadLimit         int64
 	UploadLimit           int64
+	DownloadLimiter       *rate.Limiter // optional shared global download limiter
 	StopSeedingOnComplete bool
 	SeedRatioLimit        float64
 	DisableDHT            bool // primarily for isolated local unit tests
@@ -55,16 +57,25 @@ type Engine struct {
 	client         *torrent.Client
 	defaultStorage storage.ClientImplCloser
 	dlLimit        *rate.Limiter
+	ownsDlLimit    bool
 	ulLimit        *rate.Limiter
+	activeHashes   map[string]string // infoHash (hex) -> active taskID
 }
 
 func New(cfg Config) *Engine {
-	dl := rate.NewLimiter(rate.Inf, 1024*1024)
+	dl := cfg.DownloadLimiter
+	ownsDl := false
+	if dl == nil {
+		dl = rate.NewLimiter(rate.Inf, 1024*1024)
+		ownsDl = true
+	}
 	ul := rate.NewLimiter(rate.Inf, 1024*1024)
 	e := &Engine{
-		cfg:     cfg,
-		dlLimit: dl,
-		ulLimit: ul,
+		cfg:          cfg,
+		dlLimit:      dl,
+		ownsDlLimit:  ownsDl,
+		ulLimit:      ul,
+		activeHashes: make(map[string]string),
 	}
 	e.SetRateLimits(cfg.DownloadLimit, cfg.UploadLimit)
 	return e
@@ -75,7 +86,10 @@ func (e *Engine) SetRateLimits(downBytesPerSec, upBytesPerSec int64) {
 	defer e.mu.Unlock()
 	e.cfg.DownloadLimit = downBytesPerSec
 	e.cfg.UploadLimit = upBytesPerSec
-	applyLimiter(e.dlLimit, downBytesPerSec)
+	// Only mutate dlLimit when owned locally; shared global limiter is managed by SpeedLimiter.
+	if e.ownsDlLimit {
+		applyLimiter(e.dlLimit, downBytesPerSec)
+	}
 	applyLimiter(e.ulLimit, upBytesPerSec)
 }
 
@@ -104,6 +118,87 @@ func applyLimiter(l *rate.Limiter, bytesPerSec int64) {
 	}
 	l.SetLimit(rate.Limit(bytesPerSec))
 	l.SetBurst(burst)
+}
+
+// ExtractInfoHash extracts the lowercase hex infohash from raw torrent bytes or a magnet URI.
+func ExtractInfoHash(rawURL string, torrentData []byte) string {
+	if len(torrentData) > 0 {
+		if mi, err := metainfo.Load(bytes.NewReader(torrentData)); err == nil {
+			return strings.ToLower(mi.HashInfoBytes().HexString())
+		}
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if strings.HasPrefix(strings.ToLower(trimmed), "magnet:") {
+		if spec, err := torrent.TorrentSpecFromMagnetUri(trimmed); err == nil {
+			return strings.ToLower(spec.InfoHash.HexString())
+		}
+	}
+	return ""
+}
+
+func isSafeTorrentPathComponent(comp string) bool {
+	if comp == "" || comp == "." || comp == ".." {
+		return false
+	}
+	if strings.ContainsAny(comp, "/\\\x00") {
+		return false
+	}
+	if filepath.VolumeName(comp) != "" || strings.ContainsRune(comp, ':') {
+		return false
+	}
+	return true
+}
+
+// validateTorrentPaths verifies that the torrent's root name and every contained file path
+// stay strictly inside saveDir, preventing path traversal and unsafe deletion targets.
+func validateTorrentPaths(saveDir string, info *metainfo.Info) (string, error) {
+	if info == nil {
+		return "", fmt.Errorf("torrent metadata is missing")
+	}
+	absSaveDir, err := filepath.Abs(filepath.Clean(saveDir))
+	if err != nil {
+		return "", fmt.Errorf("resolve save dir: %w", err)
+	}
+
+	rootName := info.BestName()
+	if !isSafeTorrentPathComponent(rootName) {
+		return "", fmt.Errorf("unsafe torrent root name: %q", rootName)
+	}
+	if info.Name != "" && !isSafeTorrentPathComponent(info.Name) {
+		return "", fmt.Errorf("unsafe torrent name: %q", info.Name)
+	}
+	if info.NameUtf8 != "" && !isSafeTorrentPathComponent(info.NameUtf8) {
+		return "", fmt.Errorf("unsafe torrent utf8 name: %q", info.NameUtf8)
+	}
+
+	targetPath := filepath.Join(absSaveDir, rootName)
+	if !util.IsSafeSubPath(absSaveDir, targetPath) {
+		return "", fmt.Errorf("torrent root escapes save directory: %q", rootName)
+	}
+
+	if info.IsDir() {
+		for _, f := range info.UpvertedFiles() {
+			for _, parts := range [][]string{f.Path, f.PathUtf8, f.BestPath()} {
+				if len(parts) == 0 {
+					continue
+				}
+				elems := make([]string, 0, len(parts)+2)
+				elems = append(elems, absSaveDir, rootName)
+				for _, part := range parts {
+					if !isSafeTorrentPathComponent(part) {
+						return "", fmt.Errorf("unsafe torrent file path component: %q", part)
+					}
+					elems = append(elems, part)
+				}
+				fullPath := filepath.Join(elems...)
+				if !util.IsSafeSubPath(targetPath, fullPath) || !util.IsSafeSubPath(absSaveDir, fullPath) {
+					return "", fmt.Errorf("torrent file escapes save directory: %q", strings.Join(parts, "/"))
+				}
+			}
+		}
+	}
+
+	return targetPath, nil
 }
 
 func (e *Engine) ensureClient() (*torrent.Client, error) {
@@ -177,6 +272,48 @@ func (e *Engine) Download(ctx context.Context, task *model.Task, cb Callbacks) e
 		return fmt.Errorf("create save dir: %w", err)
 	}
 
+	var spec *torrent.TorrentSpec
+	if len(task.TorrentData) > 0 {
+		mi, err := metainfo.Load(bytes.NewReader(task.TorrentData))
+		if err != nil {
+			return fmt.Errorf("parse .torrent file: %w", err)
+		}
+		if info, err := mi.UnmarshalInfo(); err == nil {
+			if _, verr := validateTorrentPaths(task.SaveDir, &info); verr != nil {
+				return verr
+			}
+		}
+		spec, err = torrent.TorrentSpecFromMetaInfoErr(mi)
+		if err != nil {
+			return fmt.Errorf("build torrent spec: %w", err)
+		}
+	} else if task.URL != "" {
+		spec, err = torrent.TorrentSpecFromMagnetUri(task.URL)
+		if err != nil {
+			return fmt.Errorf("parse magnet uri: %w", err)
+		}
+	} else {
+		return fmt.Errorf("no magnet uri or torrent file provided")
+	}
+
+	infoHashHex := strings.ToLower(spec.InfoHash.HexString())
+	if infoHashHex != "" {
+		e.mu.Lock()
+		if ownerID, busy := e.activeHashes[infoHashHex]; busy && ownerID != task.ID {
+			e.mu.Unlock()
+			return fmt.Errorf("duplicate BitTorrent infohash already active in another task (%s)", ownerID)
+		}
+		e.activeHashes[infoHashHex] = task.ID
+		e.mu.Unlock()
+		defer func() {
+			e.mu.Lock()
+			if e.activeHashes[infoHashHex] == task.ID {
+				delete(e.activeHashes, infoHashHex)
+			}
+			e.mu.Unlock()
+		}()
+	}
+
 	// Dedicated per-task BoltDB piece completion inside DataDir so user's Downloads stays clean
 	pcDir := filepath.Join(e.cfg.DataDir, "bt-pieces", task.ID)
 	if err := os.MkdirAll(pcDir, 0o755); err != nil {
@@ -194,30 +331,14 @@ func (e *Engine) Download(ctx context.Context, task *model.Task, cb Callbacks) e
 	})
 	defer taskStorage.Close()
 
-	var spec *torrent.TorrentSpec
-	if len(task.TorrentData) > 0 {
-		mi, err := metainfo.Load(bytes.NewReader(task.TorrentData))
-		if err != nil {
-			return fmt.Errorf("parse .torrent file: %w", err)
-		}
-		spec, err = torrent.TorrentSpecFromMetaInfoErr(mi)
-		if err != nil {
-			return fmt.Errorf("build torrent spec: %w", err)
-		}
-	} else if task.URL != "" {
-		spec, err = torrent.TorrentSpecFromMagnetUri(task.URL)
-		if err != nil {
-			return fmt.Errorf("parse magnet uri: %w", err)
-		}
-	} else {
-		return fmt.Errorf("no magnet uri or torrent file provided")
-	}
-
 	spec.Storage = taskStorage
 
-	t, _, err := cl.AddTorrentSpec(spec)
+	t, isNew, err := cl.AddTorrentSpec(spec)
 	if err != nil {
 		return fmt.Errorf("add torrent: %w", err)
+	}
+	if !isNew {
+		return fmt.Errorf("torrent infohash is already active in client")
 	}
 	defer t.Drop()
 
@@ -228,16 +349,27 @@ func (e *Engine) Download(ctx context.Context, task *model.Task, cb Callbacks) e
 	case <-t.GotInfo():
 	}
 
+	info := t.Info()
+	targetPath, err := validateTorrentPaths(task.SaveDir, info)
+	if err != nil {
+		return err
+	}
+
+	// Double-check every file exposed by torrent.Files() stays strictly within SaveDir
+	absSaveDir, _ := filepath.Abs(filepath.Clean(task.SaveDir))
+	for _, f := range t.Files() {
+		relPath := filepath.FromSlash(f.DisplayPath())
+		full := filepath.Join(absSaveDir, relPath)
+		if !util.IsSafeSubPath(absSaveDir, full) {
+			return fmt.Errorf("torrent file path escapes save directory: %q", f.DisplayPath())
+		}
+	}
+
 	t.DownloadAll()
 
-	info := t.Info()
-	displayName := util.SanitizeFilename(t.Name())
+	displayName := util.SanitizeFilename(info.BestName())
 	if displayName == "" {
 		displayName = task.Filename
-	}
-	targetPath := filepath.Join(task.SaveDir, t.Name())
-	if info != nil && !info.IsDir() {
-		targetPath = filepath.Join(task.SaveDir, info.Name)
 	}
 
 	buildUpdate := func(dlSpeed, ulSpeed int64, seeding bool) ProgressUpdate {
@@ -272,7 +404,7 @@ func (e *Engine) Download(ctx context.Context, task *model.Task, cb Callbacks) e
 		}
 
 		return ProgressUpdate{
-			InfoHash:    t.InfoHash().HexString(),
+			InfoHash:    strings.ToLower(t.InfoHash().HexString()),
 			Filename:    displayName,
 			FilePath:    targetPath,
 			TotalSize:   total,
@@ -300,6 +432,7 @@ func (e *Engine) Download(ctx context.Context, task *model.Task, cb Callbacks) e
 	initStats := t.Stats()
 	lastUl := initStats.BytesWrittenData.Int64()
 	lastTime := time.Now()
+	motwWritten := false
 
 	for {
 		select {
@@ -331,6 +464,10 @@ func (e *Engine) Download(ctx context.Context, task *model.Task, cb Callbacks) e
 			e.mu.Unlock()
 
 			if complete {
+				if !motwWritten {
+					motwWritten = true
+					_ = util.WriteMarkOfTheWeb(targetPath, "", "")
+				}
 				upd := buildUpdate(0, ulSpd, !stopOnComplete)
 				if stopOnComplete {
 					if cb.OnProgress != nil {

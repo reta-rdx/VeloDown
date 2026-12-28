@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -204,4 +207,101 @@ func TestFallbackNonRangeServer(t *testing.T) {
 	if fmt.Sprintf("%x", sha256.Sum256(got)) != fmt.Sprintf("%x", expectedHash) {
 		t.Fatal("hash verify failed")
 	}
+	if runtime.GOOS == "windows" {
+		if ads, err := os.ReadFile(task.FilePath + ":Zone.Identifier"); err == nil {
+			if !strings.Contains(string(ads), "ZoneId=3") {
+				t.Fatalf("expected ZoneId=3 in HTTP MoTW ADS, got %q", string(ads))
+			}
+		}
+	}
+}
+
+func TestRedirectCredentialPolicy(t *testing.T) {
+	mustURL := func(s string) *url.URL {
+		u, err := url.Parse(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+
+	// HTTPS -> HTTP downgrade must block cookies
+	if CanForwardCookie(mustURL("https://example.com/a"), mustURL("http://example.com/b")) {
+		t.Fatal("expected HTTPS->HTTP downgrade to block cookie")
+	}
+	// Public suffix targets must block cookies
+	if CanForwardCookie(mustURL("https://user.github.io/a"), mustURL("https://github.io/b")) {
+		t.Fatal("expected public suffix github.io to block cookie")
+	}
+	if CanForwardCookie(mustURL("https://shop.co.uk/a"), mustURL("https://co.uk/b")) {
+		t.Fatal("expected public suffix co.uk to block cookie")
+	}
+	// Parent -> arbitrary subdomain must block cookies
+	if CanForwardCookie(mustURL("https://example.com/a"), mustURL("https://untrusted.example.com/b")) {
+		t.Fatal("expected parent->subdomain redirect to block host-only cookie")
+	}
+	// Subdomain -> legitimate parent domain within same eTLD+1 allowed
+	if !CanForwardCookie(mustURL("https://dl.example.com/a"), mustURL("https://example.com/b")) {
+		t.Fatal("expected subdomain->parent within same eTLD+1 to allow cookie")
+	}
+	// HTTP -> HTTPS upgrade on same host allowed
+	if !CanForwardCookie(mustURL("http://example.com/a"), mustURL("https://example.com/b")) {
+		t.Fatal("expected HTTP->HTTPS upgrade on same host to allow cookie")
+	}
+
+	// End-to-end redirect across different localhost ports must NOT leak Cookie or Authorization
+	var targetCookie, targetAuth string
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetCookie = r.Header.Get("Cookie")
+		targetAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte("redirected-ok"))
+	}))
+	defer targetSrv.Close()
+
+	origSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/final.bin", http.StatusFound)
+	}))
+	defer origSrv.Close()
+
+	cl := NewHTTPClient("")
+	req, _ := http.NewRequest(http.MethodGet, origSrv.URL+"/start", nil)
+	ApplyHeaders(req, map[string]string{
+		"Cookie":        "sid=secret",
+		"Authorization": "Bearer secret-token",
+	}, "TestUA")
+	resp, err := cl.Do(req)
+	if err != nil {
+		t.Fatalf("redirect request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if targetCookie != "" {
+		t.Fatalf("expected Cookie stripped across redirect origin boundary, got %q", targetCookie)
+	}
+	if targetAuth != "" {
+		t.Fatalf("expected Authorization stripped across redirect origin boundary, got %q", targetAuth)
+	}
+}
+
+func TestConcurrentUpdateConfigNoRace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "tiny.bin", time.Now(), bytes.NewReader([]byte("hello world")))
+	}))
+	defer srv.Close()
+
+	eng := New("", "UA-0", nil)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			eng.UpdateConfig("", fmt.Sprintf("UA-%d", i))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			_, _ = eng.Probe(context.Background(), srv.URL+"/tiny.bin", nil)
+		}
+	}()
+	wg.Wait()
 }

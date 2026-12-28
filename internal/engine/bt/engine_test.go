@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +20,61 @@ import (
 
 	"velodown/internal/model"
 )
+
+func TestValidateTorrentPathsTraversal(t *testing.T) {
+	saveDir := t.TempDir()
+
+	badCases := []struct {
+		name string
+		info metainfo.Info
+	}{
+		{name: "empty name", info: metainfo.Info{Name: ""}},
+		{name: "dot", info: metainfo.Info{Name: "."}},
+		{name: "dotdot", info: metainfo.Info{Name: ".."}},
+		{name: "slash escape", info: metainfo.Info{Name: "../escape.bin"}},
+		{name: "backslash escape", info: metainfo.Info{Name: `..\escape.bin`}},
+		{name: "utf8 escape", info: metainfo.Info{Name: "ok", NameUtf8: ".."}},
+		{name: "drive colon", info: metainfo.Info{Name: "C:evil.exe"}},
+		{
+			name: "multi-file path traversal",
+			info: metainfo.Info{
+				Name: "legit-folder",
+				Files: []metainfo.FileInfo{
+					{Path: []string{"sub", "..", "..", "evil.exe"}},
+				},
+			},
+		},
+		{
+			name: "multi-file utf8 path traversal",
+			info: metainfo.Info{
+				Name: "legit-folder",
+				Files: []metainfo.FileInfo{
+					{Path: []string{"ok.txt"}, PathUtf8: []string{"..", "evil.txt"}},
+				},
+			},
+		},
+	}
+
+	for _, tc := range badCases {
+		if _, err := validateTorrentPaths(saveDir, &tc.info); err == nil {
+			t.Fatalf("expected error for malicious torrent metadata (%s), got nil", tc.name)
+		}
+	}
+
+	goodInfo := metainfo.Info{
+		Name: "Ubuntu-ISO",
+		Files: []metainfo.FileInfo{
+			{Path: []string{"subdir", "ubuntu.iso"}},
+		},
+	}
+	target, err := validateTorrentPaths(saveDir, &goodInfo)
+	if err != nil {
+		t.Fatalf("expected valid torrent metadata to pass, got error: %v", err)
+	}
+	if !strings.HasSuffix(target, "Ubuntu-ISO") {
+		t.Fatalf("unexpected validated target path: %q", target)
+	}
+}
 
 func TestLocalBitTorrentDownload(t *testing.T) {
 	seedDir := t.TempDir()
@@ -118,5 +175,13 @@ func TestLocalBitTorrentDownload(t *testing.T) {
 	}
 	if sha256.Sum256(got) != expectedHash {
 		t.Fatalf("BT downloaded file SHA-256 mismatch")
+	}
+
+	if runtime.GOOS == "windows" {
+		if ads, err := os.ReadFile(outPath + ":Zone.Identifier"); err == nil {
+			if !strings.Contains(string(ads), "ZoneId=3") {
+				t.Fatalf("expected ZoneId=3 in BT MoTW ADS, got %q", string(ads))
+			}
+		}
 	}
 }
