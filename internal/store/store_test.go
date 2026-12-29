@@ -25,10 +25,10 @@ func TestStoreCRUD(t *testing.T) {
 
 	task := &model.Task{
 		ID:          "task-1",
-		Type:        model.TaskTypeHTTP,
+		Type:        model.TaskTypeBT,
 		Status:      model.StatusPaused,
-		URL:         "https://example.com/test.zip",
-		Filename:    "test.zip",
+		URL:         "",
+		Filename:    "test.torrent",
 		TorrentData: []byte("dummy"),
 		CreatedAt:   time.Now(),
 		UpdatedAt:   time.Now(),
@@ -38,8 +38,26 @@ func TestStoreCRUD(t *testing.T) {
 	}
 
 	tasks, err := st.LoadTasks()
-	if err != nil || len(tasks) != 1 || tasks[0].ID != "task-1" || string(tasks[0].TorrentData) != "dummy" {
+	if err != nil || len(tasks) != 1 || tasks[0].ID != "task-1" || string(tasks[0].TorrentData) != "dummy" || !tasks[0].HasTorrentData {
 		t.Fatalf("load tasks mismatch: err=%v tasks=%+v", err, tasks)
+	}
+
+	// R14-15: Overwriting the same ID with a non-BT task must purge stale bucketTorrents[id]
+	httpOverwrite := &model.Task{
+		ID:          "task-1",
+		Type:        model.TaskTypeHTTP,
+		Status:      model.StatusPaused,
+		URL:         "https://example.com/test.zip",
+		Filename:    "test.zip",
+		TorrentData: []byte("should-be-dropped"),
+		CreatedAt:   time.Now(),
+		UpdatedAt:   time.Now(),
+	}
+	if err := st.SaveTask(httpOverwrite); err != nil {
+		t.Fatalf("overwrite non-BT task: %v", err)
+	}
+	if td, err := st.LoadTorrentData("task-1"); err != nil || len(td) != 0 {
+		t.Fatalf("expected bucketTorrents purged on non-BT overwrite, got %q err=%v", string(td), err)
 	}
 
 	if err := st.DeleteTask("task-1"); err != nil {

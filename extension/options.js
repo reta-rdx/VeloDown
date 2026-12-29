@@ -69,8 +69,18 @@ async function load() {
 }
 
 async function save() {
+  const rawPort = Number($('port').value)
+  if (!Number.isInteger(rawPort) || rawPort < 1024 || rawPort > 65535) {
+    showStatus('本地端口必须为 1024–65535 之间的整数', false)
+    return
+  }
+  const rawMinSize = Number($('minSizeMB').value)
+  const safeMinSize =
+    Number.isFinite(rawMinSize) && rawMinSize > 0 ? Math.min(rawMinSize, 1048576) : 0
+  $('minSizeMB').value = safeMinSize
+
   const localNext = {
-    port: Number($('port').value) || LOCAL_DEFAULTS.port,
+    port: rawPort,
     token: $('token').value.trim(),
   }
   const syncNext = {
@@ -78,17 +88,21 @@ async function save() {
     sniffMedia: $('sniffMedia').checked,
     autoWake: $('autoWake').checked,
     takeoverMode: $('takeoverMode').value,
-    minSizeMB: Math.max(0, Number($('minSizeMB').value) || 0),
+    minSizeMB: safeMinSize,
     includeExts: $('includeExts').value.trim(),
     excludeExts: $('excludeExts').value.trim(),
     excludeDomains: $('excludeDomains').value.trim(),
   }
-  await Promise.all([
-    chrome.storage.local.set(localNext),
-    chrome.storage.sync.set(syncNext),
-    chrome.storage.sync.remove(['token', 'port']).catch(() => {}),
-  ])
-  showStatus('设置已保存并立即生效！（Token 与端口仅保存在本机，不上传云端）', true)
+  try {
+    await Promise.all([
+      chrome.storage.local.set(localNext),
+      chrome.storage.sync.set(syncNext),
+      chrome.storage.sync.remove(['token', 'port']).catch(() => {}),
+    ])
+    showStatus('设置已保存并立即生效！（Token 与端口仅保存在本机，不上传云端）', true)
+  } catch (err) {
+    showStatus(`保存失败（可能超出浏览器同步存储配额）：${err?.message || err}`, false)
+  }
 }
 
 $('btnSave').onclick = save
@@ -100,9 +114,14 @@ $('btnCopyExtId').onclick = () => {
 }
 
 $('btnTest').onclick = async () => {
+  const rawPort = Number($('port').value)
+  if (!Number.isInteger(rawPort) || rawPort < 1024 || rawPort > 65535) {
+    showStatus('本地端口必须为 1024–65535 之间的整数', false)
+    return
+  }
   const res = await chrome.runtime.sendMessage({
     type: 'TEST_CONNECTION',
-    port: Number($('port').value) || 16888,
+    port: rawPort,
     token: $('token').value.trim(),
   })
   if (res?.ok) {
@@ -115,8 +134,12 @@ $('btnTest').onclick = async () => {
 $('btnAutoPair').onclick = async () => {
   showStatus('正在通过 Native Messaging 自动读取桌面端配置...', true)
   const res = await chrome.runtime.sendMessage({ type: 'WAKE_AND_PAIR' })
-  if (res?.ok) {
-    await load()
+  if (res?.ok && res?.token) {
+    // Update only port & token fields without wiping unsaved filter rules on the form.
+    if (typeof res.port === 'number' && res.port >= 1024 && res.port <= 65535) {
+      $('port').value = res.port
+    }
+    $('token').value = String(res.token).trim()
     showStatus('已成功从 VeloDown 自动同步端口与 Token！', true)
   } else {
     showStatus(res?.error || '尚未注册 Native Messaging，请先手动复制 Token 或在客户端一键注册唤醒。', false)

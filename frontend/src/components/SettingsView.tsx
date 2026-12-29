@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   CheckCircle2,
   Clipboard,
@@ -22,17 +22,63 @@ interface SettingsViewProps {
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void
 }
 
+function parseFiniteNonNegative(raw: string, prev: number, max?: number): number {
+  if (raw.trim() === '') return 0
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return Number.isFinite(prev) ? prev : 0
+  const clamped = Math.max(0, n)
+  return max !== undefined ? Math.min(clamped, max) : clamped
+}
+
+function finiteOrZero(n: number): number {
+  return Number.isFinite(n) ? n : 0
+}
+
 export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onSaved, onToast }) => {
   const [form, setForm] = useState<Settings>(settings)
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null)
-  const [extText, setExtText] = useState(settings.clipboardExtensions.join(', '))
-  const [extensionID, setExtensionID] = useState('')
+  const [extText, setExtText] = useState((settings.clipboardExtensions || []).join(', '))
+  const [extensionID, setExtensionID] = useState(settings.allowedExtensionId || '')
   const [saving, setSaving] = useState(false)
   const [installingHost, setInstallingHost] = useState(false)
+  const prevSettingsRef = useRef<Settings>(settings)
 
   useEffect(() => {
+    const prev = prevSettingsRef.current
+    prevSettingsRef.current = settings
+    const {
+      theme: prevTheme,
+      apiToken: prevTok,
+      allowedExtensionId: prevExt,
+      ...prevRest
+    } = prev
+    const {
+      theme: nextTheme,
+      apiToken: nextTok,
+      allowedExtensionId: nextExt,
+      ...nextRest
+    } = settings
+    if (JSON.stringify(prevRest) === JSON.stringify(nextRest)) {
+      // Preserve unsaved form edits whenever non-meta settings did not change on the backend
+      // (covers theme toggle, token rotation, extension bind/unbind, and identical-settings refreshes).
+      if (prevTheme !== nextTheme || prevTok !== nextTok || prevExt !== nextExt) {
+        setForm((f) => ({
+          ...f,
+          theme: nextTheme,
+          apiToken: nextTok,
+          allowedExtensionId: nextExt,
+        }))
+        if (prevExt !== nextExt) {
+          setExtensionID(nextExt || '')
+        }
+      }
+      return
+    }
     setForm(settings)
-    setExtText(settings.clipboardExtensions.join(', '))
+    setExtText((settings.clipboardExtensions || []).join(', '))
+    if (prevExt !== nextExt) {
+      setExtensionID(nextExt || '')
+    }
   }, [settings])
 
   const loadSystemInfo = async () => {
@@ -47,16 +93,54 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onSaved, o
   }, [])
 
   const save = async () => {
+    const port = Number(form.apiPort)
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      onToast('本地接管端口必须为 1024–65535 之间的整数', 'error')
+      return
+    }
+    const safeInt = (v: number, fallback: number, min: number, max?: number) => {
+      if (!Number.isFinite(v)) return fallback
+      let n = Math.round(v)
+      if (n < min) n = min
+      if (max !== undefined && n > max) n = max
+      return n
+    }
+    const trimmedExtID = extensionID.trim()
+    const prevBoundExtID = (form.allowedExtensionId || '').trim()
+    // Validate extension ID upfront and commit updateSettings BEFORE bindExtensionID so an invalid
+    // proxy/port never leaves extension binding or Native Host registration half-mutated (R16-06).
+    if (
+      trimmedExtID !== prevBoundExtID &&
+      trimmedExtID !== '' &&
+      !/^(?:chrome-extension:\/\/)?[a-pA-P]{32}\/?$/.test(trimmedExtID)
+    ) {
+      onToast('扩展程序 ID 格式无效：应为 32 位字母（a-p）', 'error')
+      return
+    }
     setSaving(true)
     try {
       const parsedExts = extText
-        .split(/[,\s]+/)
-        .map((s) => s.trim())
+        .split(/[,，;；、\s]+/)
+        .map((s) => s.trim().replace(/^\*\./, '').replace(/^\./, ''))
         .filter(Boolean)
-      const next = await backend.updateSettings({
+      let next = await backend.updateSettings({
         ...form,
+        apiPort: port,
+        allowedExtensionId: prevBoundExtID,
+        maxConcurrentTasks: safeInt(form.maxConcurrentTasks, settings.maxConcurrentTasks, 1, 20),
+        defaultConnections: safeInt(form.defaultConnections, settings.defaultConnections, 1, 32),
+        hlsConcurrency: safeInt(form.hlsConcurrency, settings.hlsConcurrency, 1, 32),
+        globalSpeedLimit: Number.isFinite(form.globalSpeedLimit) ? Math.max(0, Math.round(form.globalSpeedLimit)) : 0,
+        globalUploadLimit: Number.isFinite(form.globalUploadLimit) ? Math.max(0, Math.round(form.globalUploadLimit)) : 0,
+        seedRatioLimit: Number.isFinite(form.seedRatioLimit) ? Math.max(0, form.seedRatioLimit) : 0,
         clipboardExtensions: parsedExts,
       })
+      if (trimmedExtID !== prevBoundExtID) {
+        next = await backend.bindExtensionID(trimmedExtID)
+      }
+      setForm(next)
+      setExtText((next.clipboardExtensions || []).join(', '))
+      setExtensionID(next.allowedExtensionId || '')
       onSaved(next)
       onToast('设置已保存并实时生效', 'success')
       void loadSystemInfo()
@@ -77,7 +161,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onSaved, o
   const regenToken = async () => {
     try {
       const next = await backend.regenerateAPIToken()
-      setForm(next)
+      // Patch only apiToken in form so unsaved changes to other fields are preserved.
+      setForm((f) => ({ ...f, apiToken: next.apiToken }))
       onSaved(next)
       onToast('已生成新的安全配对 Token，请同步更新浏览器扩展设置', 'info')
     } catch (err: any) {
@@ -92,14 +177,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onSaved, o
     )
   }
 
+  const syncFreshExtensionBinding = async (preserveInputIfUnchanged = false) => {
+    try {
+      const freshSettings = await backend.getSettings()
+      if (freshSettings) {
+        const prevBound = form.allowedExtensionId || ''
+        const nextBound = freshSettings.allowedExtensionId || ''
+        setForm((f) => ({ ...f, allowedExtensionId: freshSettings.allowedExtensionId }))
+        onSaved(freshSettings)
+        if (!preserveInputIfUnchanged || nextBound !== prevBound) {
+          setExtensionID(nextBound)
+        }
+      }
+    } catch {}
+  }
+
   const installHost = async () => {
     setInstallingHost(true)
     try {
       const manifestPath = await backend.installNativeHost(extensionID)
+      await syncFreshExtensionBinding(false)
       onToast(`Native Messaging 注册成功！清单路径：${manifestPath}`, 'success')
       void loadSystemInfo()
     } catch (err: any) {
+      await syncFreshExtensionBinding(true)
       onToast(err?.message || String(err), 'error')
+      void loadSystemInfo()
+    } finally {
+      setInstallingHost(false)
+    }
+  }
+
+  const unbindExtension = async () => {
+    setInstallingHost(true)
+    try {
+      const next = await backend.bindExtensionID('')
+      setForm((f) => ({ ...f, allowedExtensionId: '' }))
+      onSaved(next)
+      setExtensionID('')
+      onToast('已解除扩展 ID 绑定限制', 'info')
+      void loadSystemInfo()
+    } catch (err: any) {
+      onToast(`解除绑定失败：${err?.message || err}`, 'error')
     } finally {
       setInstallingHost(false)
     }
@@ -136,8 +255,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onSaved, o
             <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">本地接管端口 (127.0.0.1)</label>
             <input
               type="number"
-              value={form.apiPort}
-              onChange={(e) => setForm((f) => ({ ...f, apiPort: Number(e.target.value) }))}
+              value={finiteOrZero(form.apiPort)}
+              onChange={(e) =>
+                setForm((f) => ({
+                  ...f,
+                  apiPort: Math.trunc(parseFiniteNonNegative(e.target.value, f.apiPort, 65535)),
+                }))
+              }
               className="w-full rounded-xl bg-slate-100 dark:bg-surface-950 border border-slate-200 dark:border-slate-700/80 px-3 py-2 text-xs font-mono"
             />
           </div>
@@ -236,8 +360,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onSaved, o
               disabled={installingHost}
               className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium shrink-0 disabled:opacity-50"
             >
-              {installingHost ? '注册中...' : '一键注册唤醒'}
+              {installingHost ? '处理中...' : '一键注册唤醒'}
             </button>
+            {(form.allowedExtensionId || sysInfo?.effectiveExtensionId) && (
+              <button
+                type="button"
+                onClick={unbindExtension}
+                disabled={installingHost}
+                title={`当前已限制仅允许扩展 ${form.allowedExtensionId || sysInfo?.effectiveExtensionId} 访问本地 API`}
+                className="px-3 py-1.5 rounded-xl bg-slate-200/80 dark:bg-surface-800 hover:bg-rose-500/15 hover:text-rose-500 text-slate-600 dark:text-slate-300 text-xs font-medium shrink-0 disabled:opacity-50 transition-colors"
+              >
+                解除绑定
+              </button>
+            )}
           </div>
         </div>
       </section>
@@ -315,8 +450,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onSaved, o
               type="number"
               min={1}
               max={20}
-              value={form.maxConcurrentTasks}
-              onChange={(e) => setForm((f) => ({ ...f, maxConcurrentTasks: Number(e.target.value) }))}
+              value={finiteOrZero(form.maxConcurrentTasks)}
+              onChange={(e) =>
+                setForm((f) => ({
+                  ...f,
+                  maxConcurrentTasks: Math.trunc(
+                    parseFiniteNonNegative(e.target.value, f.maxConcurrentTasks, 20)
+                  ),
+                }))
+              }
               className="w-full rounded-xl bg-slate-100 dark:bg-surface-950 border border-slate-200 dark:border-slate-700/80 px-3 py-2 font-mono"
             />
           </div>
@@ -326,8 +468,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onSaved, o
               type="number"
               min={1}
               max={32}
-              value={form.defaultConnections}
-              onChange={(e) => setForm((f) => ({ ...f, defaultConnections: Number(e.target.value) }))}
+              value={finiteOrZero(form.defaultConnections)}
+              onChange={(e) =>
+                setForm((f) => ({
+                  ...f,
+                  defaultConnections: Math.trunc(
+                    parseFiniteNonNegative(e.target.value, f.defaultConnections, 32)
+                  ),
+                }))
+              }
               className="w-full rounded-xl bg-slate-100 dark:bg-surface-950 border border-slate-200 dark:border-slate-700/80 px-3 py-2 font-mono"
             />
           </div>
@@ -337,8 +486,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onSaved, o
               type="number"
               min={1}
               max={32}
-              value={form.hlsConcurrency}
-              onChange={(e) => setForm((f) => ({ ...f, hlsConcurrency: Number(e.target.value) }))}
+              value={finiteOrZero(form.hlsConcurrency)}
+              onChange={(e) =>
+                setForm((f) => ({
+                  ...f,
+                  hlsConcurrency: Math.trunc(
+                    parseFiniteNonNegative(e.target.value, f.hlsConcurrency, 32)
+                  ),
+                }))
+              }
               className="w-full rounded-xl bg-slate-100 dark:bg-surface-950 border border-slate-200 dark:border-slate-700/80 px-3 py-2 font-mono"
             />
           </div>
@@ -348,9 +504,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onSaved, o
               type="number"
               min={0}
               step={512}
-              value={Math.round(form.globalSpeedLimit / 1024)}
+              value={Math.round(finiteOrZero(form.globalSpeedLimit) / 1024)}
               onChange={(e) =>
-                setForm((f) => ({ ...f, globalSpeedLimit: Math.max(0, Number(e.target.value)) * 1024 }))
+                setForm((f) => ({
+                  ...f,
+                  globalSpeedLimit:
+                    Math.round(
+                      parseFiniteNonNegative(
+                        e.target.value,
+                        Math.round(finiteOrZero(f.globalSpeedLimit) / 1024),
+                        10 * 1024 * 1024
+                      )
+                    ) * 1024,
+                }))
               }
               className="w-full rounded-xl bg-slate-100 dark:bg-surface-950 border border-slate-200 dark:border-slate-700/80 px-3 py-2 font-mono"
             />
@@ -382,10 +548,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onSaved, o
                 placeholder="自动检测 PATH 中的 ffmpeg"
                 className="flex-1 rounded-xl bg-slate-100 dark:bg-surface-950 border border-slate-200 dark:border-slate-700/80 px-3 py-2 font-mono select-text"
               />
-              {sysInfo?.ffmpegAvailable && (
+              {form.ffmpegPath.trim() !== (settings.ffmpegPath || '').trim() ? (
+                <span className="text-slate-400 text-[11px] font-medium shrink-0">保存后检测</span>
+              ) : sysInfo?.ffmpegAvailable ? (
                 <span className="text-emerald-500 text-[11px] font-medium shrink-0 flex items-center gap-1">
                   <ShieldCheck className="w-3.5 h-3.5" /> 就绪
                 </span>
+              ) : form.ffmpegPath.trim() ? (
+                <span className="text-amber-500 text-[11px] font-medium shrink-0">路径无效</span>
+              ) : (
+                <span className="text-slate-400 text-[11px] font-medium shrink-0">未检测到</span>
               )}
             </div>
           </div>
@@ -414,9 +586,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onSaved, o
               type="number"
               min={0}
               step={128}
-              value={Math.round(form.globalUploadLimit / 1024)}
+              value={Math.round(finiteOrZero(form.globalUploadLimit) / 1024)}
               onChange={(e) =>
-                setForm((f) => ({ ...f, globalUploadLimit: Math.max(0, Number(e.target.value)) * 1024 }))
+                setForm((f) => ({
+                  ...f,
+                  globalUploadLimit:
+                    Math.round(
+                      parseFiniteNonNegative(
+                        e.target.value,
+                        Math.round(finiteOrZero(f.globalUploadLimit) / 1024),
+                        10 * 1024 * 1024
+                      )
+                    ) * 1024,
+                }))
               }
               className="w-full rounded-xl bg-slate-100 dark:bg-surface-950 border border-slate-200 dark:border-slate-700/80 px-3 py-2 font-mono"
             />
@@ -427,8 +609,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onSaved, o
               type="number"
               min={0}
               step={0.1}
-              value={form.seedRatioLimit}
-              onChange={(e) => setForm((f) => ({ ...f, seedRatioLimit: Math.max(0, Number(e.target.value)) }))}
+              value={finiteOrZero(form.seedRatioLimit)}
+              onChange={(e) =>
+                setForm((f) => ({
+                  ...f,
+                  seedRatioLimit: parseFiniteNonNegative(e.target.value, f.seedRatioLimit, 1000),
+                }))
+              }
               className="w-full rounded-xl bg-slate-100 dark:bg-surface-950 border border-slate-200 dark:border-slate-700/80 px-3 py-2 font-mono"
             />
           </div>

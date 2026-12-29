@@ -7,10 +7,12 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
+
+const maxNativeStdoutBytes = 1024 * 1024 // Chrome/Edge hard 1 MiB limit on Native Host stdout frames
 
 type bridgeInfo struct {
 	Port    int    `json:"port"`
@@ -32,15 +34,52 @@ type outgoingMsg struct {
 	Error   string `json:"error,omitempty"`
 }
 
-func loadBridgeInfo() bridgeInfo {
-	cfgDir, _ := os.UserConfigDir()
-	p := filepath.Join(cfgDir, "VeloDown", "bridge.json")
-	info := bridgeInfo{Port: 16888, Mode: "confirm"}
-	if data, err := os.ReadFile(p); err == nil {
-		_ = json.Unmarshal(data, &info)
+func resolveBridgePath() string {
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		return filepath.Join(cfgDir, "VeloDown", "bridge.json")
 	}
-	if info.Port == 0 {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".velodown", "bridge.json")
+}
+
+func loadBridgeInfoFromPath(p string) bridgeInfo {
+	info := bridgeInfo{Port: 16888, Mode: "confirm"}
+	for attempt := 0; attempt < 3; attempt++ {
+		if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
+			var parsed bridgeInfo
+			if json.Unmarshal(data, &parsed) == nil {
+				if parsed.Port != 0 {
+					info.Port = parsed.Port
+				}
+				if parsed.Token != "" {
+					info.Token = parsed.Token
+				}
+				if parsed.ExePath != "" {
+					info.ExePath = parsed.ExePath
+				}
+				if parsed.Mode != "" {
+					info.Mode = parsed.Mode
+				}
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if info.Port < 1024 || info.Port > 65535 {
 		info.Port = 16888
+	}
+	if info.ExePath != "" {
+		cleanExe := filepath.Clean(strings.TrimSpace(info.ExePath))
+		if strings.HasPrefix(cleanExe, `\\`) ||
+			strings.HasPrefix(cleanExe, "//") ||
+			!filepath.IsAbs(cleanExe) ||
+			!strings.EqualFold(filepath.Ext(cleanExe), ".exe") {
+			info.ExePath = ""
+		} else if st, err := os.Stat(cleanExe); err != nil || st.IsDir() {
+			info.ExePath = ""
+		} else {
+			info.ExePath = cleanExe
+		}
 	}
 	if info.ExePath == "" {
 		if self, err := os.Executable(); err == nil {
@@ -50,8 +89,17 @@ func loadBridgeInfo() bridgeInfo {
 	return info
 }
 
+func loadBridgeInfo() bridgeInfo {
+	return loadBridgeInfoFromPath(resolveBridgePath())
+}
+
 func pingDesktop(port int) bool {
-	client := &http.Client{Timeout: 800 * time.Millisecond}
+	client := &http.Client{
+		Timeout: 800 * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/ping", port))
 	if err != nil {
 		return false
@@ -90,6 +138,15 @@ func writeNativeMessage(v any) {
 	if err != nil {
 		return
 	}
+	if len(data) > maxNativeStdoutBytes {
+		data, err = json.Marshal(outgoingMsg{
+			OK:    false,
+			Error: "response exceeds native messaging 1 MiB frame limit",
+		})
+		if err != nil || len(data) > maxNativeStdoutBytes {
+			return
+		}
+	}
 	_ = binary.Write(os.Stdout, binary.LittleEndian, uint32(len(data)))
 	_, _ = os.Stdout.Write(data)
 }
@@ -100,12 +157,15 @@ func main() {
 		return
 	}
 	var req incomingMsg
-	_ = json.Unmarshal(raw, &req)
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeNativeMessage(outgoingMsg{OK: false, Error: "invalid request json"})
+		return
+	}
 
 	info := loadBridgeInfo()
 
 	switch req.Action {
-	case "config":
+	case "config", "ping":
 		writeNativeMessage(outgoingMsg{
 			OK:      true,
 			Port:    info.Port,
@@ -115,7 +175,7 @@ func main() {
 		})
 		return
 
-	case "wake", "ping", "":
+	case "wake":
 		if pingDesktop(info.Port) {
 			writeNativeMessage(outgoingMsg{
 				OK:      true,
@@ -136,32 +196,48 @@ func main() {
 			writeNativeMessage(outgoingMsg{OK: false, Error: "velodown.exe not found: " + info.ExePath})
 			return
 		}
-		cmd := exec.Command(info.ExePath)
-		cmd.Dir = filepath.Dir(info.ExePath)
-		if err := cmd.Start(); err != nil {
+		if err := launchDesktopDetached(info.ExePath); err != nil {
 			writeNativeMessage(outgoingMsg{OK: false, Error: "failed to launch VeloDown: " + err.Error()})
 			return
 		}
-		_ = cmd.Process.Release()
 
-		// Wait up to 8 seconds for local API bridge to come online
+		// Wait up to 8 seconds for local API bridge to come online AND bridge.json to contain a token.
 		deadline := time.Now().Add(8 * time.Second)
+		pingReadyAt := time.Time{}
 		for time.Now().Before(deadline) {
 			time.Sleep(300 * time.Millisecond)
 			info = loadBridgeInfo()
 			if pingDesktop(info.Port) {
-				writeNativeMessage(outgoingMsg{
-					OK:      true,
-					Port:    info.Port,
-					Token:   info.Token,
-					Mode:    info.Mode,
-					Running: true,
-				})
-				return
+				if info.Token != "" {
+					writeNativeMessage(outgoingMsg{
+						OK:      true,
+						Port:    info.Port,
+						Token:   info.Token,
+						Mode:    info.Mode,
+						Running: true,
+					})
+					return
+				}
+				if pingReadyAt.IsZero() {
+					pingReadyAt = time.Now()
+				} else if time.Since(pingReadyAt) >= 1500*time.Millisecond {
+					writeNativeMessage(outgoingMsg{
+						OK:      true,
+						Port:    info.Port,
+						Token:   info.Token,
+						Mode:    info.Mode,
+						Running: true,
+					})
+					return
+				}
 			}
 		}
 		writeNativeMessage(outgoingMsg{OK: false, Error: "timed out waiting for VeloDown startup"})
 	default:
-		writeNativeMessage(outgoingMsg{OK: false, Error: "unknown action: " + req.Action})
+		act := req.Action
+		if runes := []rune(act); len(runes) > 64 {
+			act = string(runes[:64]) + "..."
+		}
+		writeNativeMessage(outgoingMsg{OK: false, Error: "unknown action: " + act})
 	}
 }

@@ -33,7 +33,10 @@ func main() {
 		SingleInstanceLock: &options.SingleInstanceLock{
 			UniqueId: "com.velodown.desktop.singleton.v1",
 			OnSecondInstanceLaunch: func(data options.SecondInstanceData) {
-				app.onSecondInstance(optionsSecondInstance{Args: data.Args})
+				app.onSecondInstance(optionsSecondInstance{
+					Args:             data.Args,
+					WorkingDirectory: data.WorkingDirectory,
+				})
 			},
 		},
 		Windows: &windows.Options{

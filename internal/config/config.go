@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"velodown/internal/model"
 	"velodown/internal/util"
@@ -68,6 +69,10 @@ func DefaultSettings() model.Settings {
 // Normalize clamps user-provided settings into safe bounds and preserves defaults.
 func Normalize(s model.Settings) model.Settings {
 	def := DefaultSettings()
+	s.DefaultSaveDir = strings.TrimSpace(s.DefaultSaveDir)
+	s.APIToken = strings.TrimSpace(s.APIToken)
+	s.UserAgent = strings.TrimSpace(s.UserAgent)
+	s.FFmpegPath = strings.TrimSpace(s.FFmpegPath)
 	if s.DefaultSaveDir == "" {
 		s.DefaultSaveDir = def.DefaultSaveDir
 	}
@@ -92,17 +97,52 @@ func Normalize(s model.Settings) model.Settings {
 	if s.GlobalUploadLimit < 0 {
 		s.GlobalUploadLimit = 0
 	}
+	if s.SeedRatioLimit < 0 {
+		s.SeedRatioLimit = 0
+	}
+	if normProxy, err := util.NormalizeProxyURL(s.ProxyURL); err == nil {
+		s.ProxyURL = normProxy
+	} else {
+		s.ProxyURL = ""
+	}
 	if s.APIPort < 1024 || s.APIPort > 65535 {
 		s.APIPort = def.APIPort
 	}
 	if s.APIToken == "" {
 		s.APIToken = def.APIToken
 	}
+	if strings.TrimSpace(s.AllowedExtensionID) != "" {
+		if normExt, err := util.NormalizeExtensionIDString(s.AllowedExtensionID); err == nil {
+			s.AllowedExtensionID = normExt
+		} else {
+			s.AllowedExtensionID = ""
+		}
+	} else {
+		s.AllowedExtensionID = ""
+	}
 	if s.BrowserTakeoverMode != "confirm" && s.BrowserTakeoverMode != "silent" {
 		s.BrowserTakeoverMode = "confirm"
 	}
-	if len(s.ClipboardExtensions) == 0 {
+	// Only populate default clipboard extensions when nil (uninitialized); preserve an explicit
+	// non-nil empty slice []string{} when the user wants magnet/m3u8-only clipboard monitoring (R14-20).
+	if s.ClipboardExtensions == nil {
 		s.ClipboardExtensions = def.ClipboardExtensions
+	} else {
+		cleanExts := make([]string, 0, len(s.ClipboardExtensions))
+		seenExt := make(map[string]struct{}, len(s.ClipboardExtensions))
+		for _, rawExt := range s.ClipboardExtensions {
+			e := strings.ToLower(strings.TrimSpace(rawExt))
+			e = strings.TrimLeft(e, "*.")
+			if e == "" {
+				continue
+			}
+			e = "." + e
+			if _, dup := seenExt[e]; !dup {
+				seenExt[e] = struct{}{}
+				cleanExts = append(cleanExts, e)
+			}
+		}
+		s.ClipboardExtensions = cleanExts
 	}
 	if s.Theme != "dark" && s.Theme != "light" {
 		s.Theme = "dark"
@@ -110,8 +150,9 @@ func Normalize(s model.Settings) model.Settings {
 	if s.UserAgent == "" {
 		s.UserAgent = def.UserAgent
 	}
+	// Auto-detect ffmpeg in PATH whenever FFmpegPath is blank, honoring the Settings UI contract (R14-18).
 	if s.FFmpegPath == "" {
-		s.FFmpegPath = DetectFFmpeg()
+		s.FFmpegPath = def.FFmpegPath
 	}
 	return s
 }

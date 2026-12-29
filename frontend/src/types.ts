@@ -41,6 +41,7 @@ export interface Task {
   url: string
   finalUrl: string
   filename: string
+  customFilename?: boolean
   saveDir: string
   filePath: string
   mimeType: string
@@ -63,6 +64,7 @@ export interface Task {
 
   btInfoHash?: string
   btFiles?: BTFile[]
+  btFilesOmitted?: boolean
   peers: number
   seeds: number
   ratio: number
@@ -83,6 +85,7 @@ export interface AddTaskRequest {
   url: string
   torrentBase64?: string
   filename?: string
+  customFilename?: boolean
   saveDir?: string
   headers?: Record<string, string>
   referer?: string
@@ -153,7 +156,10 @@ export interface SystemInfo {
   ffmpegAvailable: boolean
   ffmpegPath: string
   apiPort: number
+  apiRunning: boolean
+  apiError?: string
   nativeHostReady: boolean
+  effectiveExtensionId?: string
   executablePath: string
   extensionDir: string
 }

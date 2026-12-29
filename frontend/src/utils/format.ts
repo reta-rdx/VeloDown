@@ -4,7 +4,7 @@ export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '未知大小'
   if (bytes === 0) return '0 B'
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
+  const i = Math.max(0, Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1))
   const val = bytes / Math.pow(1024, i)
   return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[i]}`
 }
@@ -26,7 +26,7 @@ export function formatETA(seconds: number): string {
 }
 
 export function getTaskProgress(task: Task): number {
-  if (task.status === 'completed') return 100
+  if (task.status === 'completed' || task.status === 'seeding') return 100
   if (task.type === 'hls' && task.hlsTotalSegments > 0) {
     return Math.min(100, (task.hlsDoneSegments / task.hlsTotalSegments) * 100)
   }
@@ -69,6 +69,10 @@ export function sourceLabel(source: string): string {
       return '剪贴板捕获'
     case 'batch':
       return '批量导入'
+    case 'cli':
+      return '命令行传入'
+    case 'api':
+      return 'API 调用'
     default:
       return ''
   }

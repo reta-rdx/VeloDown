@@ -36,12 +36,14 @@ var (
 )
 
 type Watcher struct {
-	mu         sync.RWMutex
-	enabled    bool
-	extensions map[string]bool
-	lastSeq    uint32
-	lastText   string
-	onDetected func(urls []string)
+	mu           sync.RWMutex
+	enabled      bool
+	extensions   map[string]bool
+	lastSeq      uint32
+	lastText     string
+	ignoredText  string
+	ignoredUntil time.Time
+	onDetected   func(urls []string)
 }
 
 func NewWatcher(enabled bool, extensions []string, onDetected func(urls []string)) *Watcher {
@@ -60,6 +62,20 @@ func (w *Watcher) SetEnabled(enabled bool) {
 	if enabled {
 		w.lastSeq = getClipboardSequenceNumber()
 	}
+	w.mu.Unlock()
+}
+
+// IgnoreText records text written to the clipboard by VeloDown itself (e.g. "Copy URL" button)
+// in a dedicated field separate from lastText so concurrent pollOnce ticks cannot race and clobber it.
+func (w *Watcher) IgnoreText(text string) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return
+	}
+	w.mu.Lock()
+	w.ignoredText = trimmed
+	w.ignoredUntil = time.Now().Add(5 * time.Second)
+	w.lastText = trimmed
 	w.mu.Unlock()
 }
 
@@ -109,8 +125,17 @@ func (w *Watcher) pollOnce() {
 		return
 	}
 
-	text, ok := readClipboardText()
+	text, ok, retryable := readClipboardText()
 	w.mu.Lock()
+	if !w.enabled {
+		w.mu.Unlock()
+		return
+	}
+	if retryable {
+		// Transient clipboard lock contention: do not advance lastSeq so the next poll retries (AUD-13).
+		w.mu.Unlock()
+		return
+	}
 	w.lastSeq = seq
 	if !ok {
 		w.mu.Unlock()
@@ -118,6 +143,11 @@ func (w *Watcher) pollOnce() {
 	}
 	text = strings.TrimSpace(text)
 	if text == "" || text == w.lastText || len(text) > 16384 {
+		w.mu.Unlock()
+		return
+	}
+	if w.ignoredText != "" && time.Now().Before(w.ignoredUntil) && text == w.ignoredText {
+		w.lastText = text
 		w.mu.Unlock()
 		return
 	}
@@ -134,6 +164,71 @@ func (w *Watcher) pollOnce() {
 	}
 }
 
+func isASCIIHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func isASCIIBase32(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '2' && c <= '7')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func isValidClipboardMagnet(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "magnet") {
+		return false
+	}
+	for k, vals := range u.Query() {
+		if !strings.EqualFold(k, "xt") {
+			continue
+		}
+		for _, xt := range vals {
+			lx := strings.ToLower(strings.TrimSpace(xt))
+			if strings.HasPrefix(lx, "urn:btih:") {
+				hash := strings.TrimPrefix(lx, "urn:btih:")
+				if (len(hash) == 40 && isASCIIHex(hash)) || (len(hash) == 32 && isASCIIBase32(hash)) {
+					return true
+				}
+			} else if strings.HasPrefix(lx, "urn:btmh:1220") {
+				hash := strings.TrimPrefix(lx, "urn:btmh:1220")
+				if len(hash) == 64 && isASCIIHex(hash) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func matchesDownloadExtension(urlPath string, exts map[string]bool) bool {
+	base := strings.ToLower(path.Base(urlPath))
+	if base == "" || base == "." || base == "/" {
+		return false
+	}
+	ext := path.Ext(base)
+	if ext == ".m3u8" || ext == ".torrent" || exts[ext] {
+		return true
+	}
+	// Support configured multi-dot extensions such as .tar.gz, .tar.xz, .tar.bz2 (R15-08).
+	for candidate := range exts {
+		if strings.Count(candidate, ".") > 1 && len(base) > len(candidate) && strings.HasSuffix(base, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
 func extractDownloadableURLs(text string, exts map[string]bool) []string {
 	lines := strings.Split(text, "\n")
 	var found []string
@@ -145,9 +240,11 @@ func extractDownloadableURLs(text string, exts map[string]bool) []string {
 			continue
 		}
 		lower := strings.ToLower(line)
-		if strings.HasPrefix(lower, "magnet:?xt=") {
-			seen[line] = true
-			found = append(found, line)
+		if strings.HasPrefix(lower, "magnet:?") {
+			if isValidClipboardMagnet(line) {
+				seen[line] = true
+				found = append(found, line)
+			}
 			continue
 		}
 		if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
@@ -157,8 +254,7 @@ func extractDownloadableURLs(text string, exts map[string]bool) []string {
 		if err != nil || u.Host == "" {
 			continue
 		}
-		ext := strings.ToLower(path.Ext(u.Path))
-		if ext == ".m3u8" || ext == ".torrent" || exts[ext] {
+		if matchesDownloadExtension(u.Path, exts) {
 			seen[line] = true
 			found = append(found, line)
 		}
@@ -171,47 +267,52 @@ func getClipboardSequenceNumber() uint32 {
 	return uint32(r)
 }
 
-func readClipboardText() (string, bool) {
+func readClipboardText() (text string, ok bool, retryable bool) {
 	avail, _, _ := procIsClipboardFormatAvail.Call(cfUnicodeText)
 	if avail == 0 {
-		return "", false
+		return "", false, false
 	}
+	// Windows clipboard lock ownership is strictly thread-affine: pin the OS thread across
+	// OpenClipboard..CloseClipboard so goroutine migration can never orphan the system clipboard lock.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	r, _, _ := procOpenClipboard.Call(0)
 	if r == 0 {
-		return "", false
+		return "", false, true
 	}
 	defer procCloseClipboard.Call()
 
 	h, _, _ := procGetClipboardData.Call(cfUnicodeText)
 	if h == 0 {
-		return "", false
+		// OpenClipboard already succeeded, so a nil handle indicates delayed-render failure rather
+		// than clipboard lock contention; advance lastSeq to avoid a 550ms infinite lock loop.
+		return "", false, false
 	}
 
 	byteLen, _, _ := procGlobalSize.Call(h)
 	if byteLen < 2 {
-		return "", false
+		return "", false, false
 	}
-	maxChars := int(byteLen / 2)
-	if maxChars > maxClipboardUTF16 {
-		maxChars = maxClipboardUTF16
-	}
-	if maxChars <= 0 {
-		return "", false
+	totalChars := int(byteLen / 2)
+	// GlobalSize can exceed actual string length due to allocator padding; copy at most
+	// maxClipboardUTF16+1 UTF-16 code units and reject ONLY if the NUL-terminated string exceeds maxClipboardUTF16.
+	readChars := totalChars
+	if readChars > maxClipboardUTF16+1 {
+		readChars = maxClipboardUTF16 + 1
 	}
 
 	ptr, _, _ := procGlobalLock.Call(h)
 	if ptr == 0 {
-		return "", false
+		return "", false, true
 	}
 	defer procGlobalUnlock.Call(h)
 
-	// Copy bounded UTF-16 bytes from the HGLOBAL block into a Go-owned slice via RtlMoveMemory,
-	// avoiding both out-of-bounds reads past GlobalSize and uintptr->unsafe.Pointer misuse.
-	buf := make([]uint16, maxChars)
+	buf := make([]uint16, readChars)
 	procRtlMoveMemory.Call(
 		uintptr(unsafe.Pointer(&buf[0])),
 		ptr,
-		uintptr(maxChars*2),
+		uintptr(readChars*2),
 	)
 	runtime.KeepAlive(buf)
 
@@ -219,5 +320,8 @@ func readClipboardText() (string, bool) {
 	for n < len(buf) && buf[n] != 0 {
 		n++
 	}
-	return syscall.UTF16ToString(buf[:n]), true
+	if n > maxClipboardUTF16 || (n == readChars && totalChars > maxClipboardUTF16) {
+		return "", false, false
+	}
+	return syscall.UTF16ToString(buf[:n]), true, false
 }

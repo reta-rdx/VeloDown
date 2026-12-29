@@ -12,10 +12,18 @@ interface WailsAppBindings {
   GetStats(): Promise<GlobalStats>
   GetSettings(): Promise<Settings>
   UpdateSettings(s: Settings): Promise<Settings>
+  SetTheme?(theme: string): Promise<Settings>
   RegenerateAPIToken(): Promise<Settings>
   ProbeURL(rawURL: string, headers: Record<string, string>): Promise<ProbeResult>
   AddTask(req: AddTaskRequest): Promise<Task>
   AddBatchURLs(rawText: string, saveDir: string, connections: number): Promise<Task[]>
+  AddBatchURLsWithOptions?(
+    rawText: string,
+    saveDir: string,
+    connections: number,
+    speedLimit: number,
+    autoStart: boolean
+  ): Promise<Task[]>
   ExpandBatchPreview(rawText: string): Promise<string[]>
   PauseTask(id: string): Promise<void>
   ResumeTask(id: string): Promise<void>
@@ -32,6 +40,9 @@ interface WailsAppBindings {
   OpenFile(taskID: string): Promise<void>
   RevealFile(taskID: string): Promise<void>
   FlushStartupArgs?(): Promise<void>
+  IgnoreClipboardText?(text: string): Promise<void>
+  ShowWindow?(): Promise<void>
+  BindExtensionID?(extensionID: string): Promise<Settings>
   InstallNativeHost(extensionID: string): Promise<string>
   GetSystemInfo(): Promise<SystemInfo>
   QuitApp(): Promise<void>
@@ -67,12 +78,29 @@ export const backend = {
   getStats: () => getApp().GetStats(),
   getSettings: () => getApp().GetSettings(),
   updateSettings: (s: Settings) => getApp().UpdateSettings(s),
+  setTheme: (theme: 'dark' | 'light') => {
+    const app = getApp()
+    if (!app.SetTheme) {
+      return Promise.reject(new Error('SetTheme binding is unavailable'))
+    }
+    return app.SetTheme(theme)
+  },
   regenerateAPIToken: () => getApp().RegenerateAPIToken(),
   probeURL: (rawURL: string, headers: Record<string, string> = {}) =>
     getApp().ProbeURL(rawURL, headers),
   addTask: (req: AddTaskRequest) => getApp().AddTask(req),
   addBatchURLs: (rawText: string, saveDir: string, connections: number) =>
     getApp().AddBatchURLs(rawText, saveDir, connections),
+  addBatchURLsWithOptions: (
+    rawText: string,
+    saveDir: string,
+    connections: number,
+    speedLimit: number,
+    autoStart: boolean
+  ) =>
+    getApp().AddBatchURLsWithOptions
+      ? getApp().AddBatchURLsWithOptions!(rawText, saveDir, connections, speedLimit, autoStart)
+      : getApp().AddBatchURLs(rawText, saveDir, connections),
   expandBatchPreview: (rawText: string) => getApp().ExpandBatchPreview(rawText),
   pauseTask: (id: string) => getApp().PauseTask(id),
   resumeTask: (id: string) => getApp().ResumeTask(id),
@@ -89,6 +117,15 @@ export const backend = {
   openFile: (taskID: string) => getApp().OpenFile(taskID),
   revealFile: (taskID: string) => getApp().RevealFile(taskID),
   flushStartupArgs: () => getApp().FlushStartupArgs?.() ?? Promise.resolve(),
+  ignoreClipboardText: (text: string) => getApp().IgnoreClipboardText?.(text) ?? Promise.resolve(),
+  showWindow: () => getApp().ShowWindow?.() ?? Promise.resolve(),
+  bindExtensionID: (extensionID: string) => {
+    const app = getApp()
+    if (!app.BindExtensionID) {
+      return Promise.reject(new Error('BindExtensionID binding is unavailable'))
+    }
+    return app.BindExtensionID(extensionID)
+  },
   installNativeHost: (extensionID: string) => getApp().InstallNativeHost(extensionID),
   getSystemInfo: () => getApp().GetSystemInfo(),
   quitApp: () => getApp().QuitApp(),

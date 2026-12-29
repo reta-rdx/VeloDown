@@ -4,9 +4,11 @@ build/bin/
 *.dll
 *.so
 *.dylib
+*.syso
 *.test
 *.out
 *.vdlpart
+.vdl_hls_*/
 
 # Frontend
 frontend/node_modules/
@@ -14,10 +16,14 @@ frontend/dist/
 frontend/wailsjs/
 frontend/package.json.md5
 
-# Local runtime data & reports
+# Local runtime data, secrets & reports
 data/
 *.db
 *.log
+.env
+.env.local
+bridge.json
+com.velodown.host.json
 code_audit_report.md
 
 # OS / IDE

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -68,6 +69,12 @@ func (s *Store) SaveTask(task *model.Task) error {
 	cp := task.Clone()
 	torrentData := cp.TorrentData
 	cp.TorrentData = nil // stored in dedicated bucket to keep task JSON compact
+	if cp.Type != model.TaskTypeBT {
+		cp.HasTorrentData = false
+		torrentData = nil
+	} else if len(torrentData) > 0 {
+		cp.HasTorrentData = true
+	}
 
 	raw, err := json.Marshal(cp)
 	if err != nil {
@@ -77,10 +84,13 @@ func (s *Store) SaveTask(task *model.Task) error {
 		if err := tx.Bucket(bucketTasks).Put([]byte(cp.ID), raw); err != nil {
 			return err
 		}
+		tb := tx.Bucket(bucketTorrents)
 		if len(torrentData) > 0 {
-			if err := tx.Bucket(bucketTorrents).Put([]byte(cp.ID), torrentData); err != nil {
-				return err
-			}
+			return tb.Put([]byte(cp.ID), torrentData)
+		}
+		if cp.Type != model.TaskTypeBT || !cp.HasTorrentData {
+			// Non-BT or magnet-only task overwrite: purge any stale .torrent blob under this ID (R14-15).
+			_ = tb.Delete([]byte(cp.ID))
 		}
 		return nil
 	})
@@ -94,6 +104,27 @@ func (s *Store) DeleteTask(id string) error {
 }
 
 func (s *Store) LoadTasks() ([]*model.Task, error) {
+	return s.loadTasks(true)
+}
+
+// LoadTasksMetadata loads all tasks without hydrating multi-megabyte TorrentData blobs into RAM.
+// Call LoadTorrentData(id) lazily only when dispatching a BitTorrent task.
+func (s *Store) LoadTasksMetadata() ([]*model.Task, error) {
+	return s.loadTasks(false)
+}
+
+func (s *Store) LoadTorrentData(id string) ([]byte, error) {
+	var data []byte
+	err := s.db.View(func(tx *bolt.Tx) error {
+		if td := tx.Bucket(bucketTorrents).Get([]byte(id)); len(td) > 0 {
+			data = append([]byte(nil), td...)
+		}
+		return nil
+	})
+	return data, err
+}
+
+func (s *Store) loadTasks(includeTorrentData bool) ([]*model.Task, error) {
 	var tasks []*model.Task
 	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketTasks)
@@ -103,8 +134,12 @@ func (s *Store) LoadTasks() ([]*model.Task, error) {
 			if err := json.Unmarshal(v, &t); err != nil {
 				return nil // skip corrupted entry instead of crashing startup
 			}
-			if td := tb.Get(k); len(td) > 0 {
-				t.TorrentData = append([]byte(nil), td...)
+			td := tb.Get(k)
+			if t.Type == model.TaskTypeBT && len(td) > 0 {
+				t.HasTorrentData = true
+				if includeTorrentData {
+					t.TorrentData = append([]byte(nil), td...)
+				}
 			}
 			tasks = append(tasks, &t)
 			return nil
@@ -138,7 +173,13 @@ func (s *Store) LoadSettings() (model.Settings, error) {
 		_ = s.SaveSettings(def)
 		return def, nil
 	}
-	return config.Normalize(settings), nil
+	hadToken := strings.TrimSpace(settings.APIToken) != ""
+	normalized := config.Normalize(settings)
+	// Persist repaired missing APIToken immediately so it never changes across restarts.
+	if !hadToken && normalized.APIToken != "" {
+		_ = s.SaveSettings(normalized)
+	}
+	return normalized, nil
 }
 
 func (s *Store) SaveSettings(settings model.Settings) error {

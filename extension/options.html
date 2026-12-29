@@ -89,13 +89,16 @@
           <select id="takeoverMode">
             <option value="inherit">跟随客户端设置</option>
             <option value="confirm">弹窗确认（选择目录与线程）</option>
-            <option value="silent">静默极速接管（直接开下）</option>
+            <option value="silent">静默极速接管（需客户端允许静默）</option>
           </select>
         </label>
         <label class="field">
           最小接管文件体积 (MB，填 0 表示所有大小都接管)
           <input type="number" id="minSizeMB" min="0" step="0.5" />
         </label>
+      </div>
+      <div class="hint">
+        安全说明：当 VeloDown 桌面端设为「弹窗确认」时，为防止未经确认的静默落盘，客户端策略优先级高于扩展静默选项。
       </div>
     </div>
 

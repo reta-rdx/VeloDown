@@ -31,6 +31,14 @@ interface ToastItem {
   tone: 'info' | 'success' | 'error'
 }
 
+interface ConfirmDialogState {
+  title: string
+  message: string
+  confirmLabel: string
+  danger?: boolean
+  onConfirm: () => void
+}
+
 const DEFAULT_SETTINGS: Settings = {
   defaultSaveDir: '',
   maxConcurrentTasks: 5,
@@ -96,17 +104,49 @@ export default function App() {
   const [speedHistory, setSpeedHistory] = useState<number[]>(() => Array(28).fill(0))
   const [search, setSearch] = useState('')
   const [toasts, setToasts] = useState<ToastItem[]>([])
+  const [apiStatus, setApiStatus] = useState<{ running: boolean; port: number; error?: string }>({
+    running: true,
+    port: 16888,
+  })
 
-  // Modal states
-  const [modalOpen, setModalOpen] = useState(false)
-  const [incomingPrompt, setIncomingPrompt] = useState<IncomingPrompt | null>(null)
+  // Modal states: keep manual NewTaskModal and incoming FIFO promptQueue isolated so
+  // clipboard/browser takeover prompts never unmount or wipe an open manual draft (R5-04 / R7-06).
+  const [manualModalOpen, setManualModalOpen] = useState(false)
+  const [promptQueue, setPromptQueue] = useState<IncomingPrompt[]>([])
   const [batchDraft, setBatchDraft] = useState('')
   const [torrentDraft, setTorrentDraft] = useState<{ name: string; base64: string } | null>(null)
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null)
+
+  const activePrompt = promptQueue[0] ?? null
+  const manualModalOpenRef = useRef(false)
+  const confirmOpenRef = useRef(false)
+  const anyModalOpenRef = useRef(false)
+  const activePromptRef = useRef(false)
+  // Keep refs synchronized synchronously during render AND eagerly inside open/close handlers (R14-20).
+  manualModalOpenRef.current = manualModalOpen
+  confirmOpenRef.current = confirmDialog !== null
+  activePromptRef.current = activePrompt !== null
+  anyModalOpenRef.current = manualModalOpen || activePrompt !== null || confirmDialog !== null
+
+  const syncModalRefs = (
+    nextManual = manualModalOpenRef.current,
+    nextPromptActive = activePromptRef.current,
+    nextConfirm = confirmOpenRef.current
+  ) => {
+    manualModalOpenRef.current = nextManual
+    activePromptRef.current = nextPromptActive
+    confirmOpenRef.current = nextConfirm
+    anyModalOpenRef.current = nextManual || nextPromptActive || nextConfirm
+  }
+
+  const updateConfirmDialog = (next: ConfirmDialogState | null) => {
+    syncModalRefs(manualModalOpenRef.current, activePromptRef.current, next !== null)
+    setConfirmDialog(next)
+  }
 
   const soundOnCompleteRef = useRef(settings.soundOnComplete)
-  useEffect(() => {
-    soundOnCompleteRef.current = settings.soundOnComplete
-  }, [settings.soundOnComplete])
+  soundOnCompleteRef.current = settings.soundOnComplete
+  const themeSeqRef = useRef(0)
 
   const pushToast = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = Date.now() + Math.random()
@@ -129,34 +169,31 @@ export default function App() {
   // Initial load + Wails event subscriptions
   useEffect(() => {
     if (!backend.isWailsReady()) return
-
-    void (async () => {
-      try {
-        const [initTasks, initSettings, initStats] = await Promise.all([
-          backend.listTasks(),
-          backend.getSettings(),
-          backend.getStats(),
-        ])
-        setTasks(initTasks || [])
-        if (initSettings) setSettings(initSettings)
-        if (initStats) setStats(initStats)
-      } catch (err) {
-        console.error('init failed:', err)
-      }
-    })()
+    let cancelled = false
+    let hydrated = false
+    const removedDuringInit = new Set<string>()
 
     const unsubs = [
       backend.onEvent('task:added', (task: Task) => {
+        if (!hydrated) removedDuringInit.delete(task.id)
         setTasks((prev) => [task, ...prev.filter((t) => t.id !== task.id)])
       }),
       backend.onEvent('task:updated', (task: Task) => {
+        if (!hydrated) removedDuringInit.delete(task.id)
         setTasks((prev) => {
           const exists = prev.some((t) => t.id === task.id)
           if (!exists) return [task, ...prev]
-          return prev.map((t) => (t.id === task.id ? task : t))
+          return prev.map((t) => {
+            if (t.id !== task.id) return t
+            if (task.btFilesOmitted && t.btFiles) {
+              return { ...task, btFiles: t.btFiles, btFilesOmitted: false }
+            }
+            return task
+          })
         })
       }),
       backend.onEvent('task:removed', (id: string) => {
+        if (!hydrated) removedDuringInit.add(id)
         setTasks((prev) => prev.filter((t) => t.id !== id))
       }),
       backend.onEvent('task:completed', (task: Task) => {
@@ -170,76 +207,243 @@ export default function App() {
         setSpeedHistory((prev) => [...prev.slice(1), next.downloadSpeed])
       }),
       backend.onEvent('prompt:incoming', (prompt: IncomingPrompt) => {
-        setBatchDraft('')
-        setTorrentDraft(null)
-        setIncomingPrompt(prompt)
-        setModalOpen(true)
+        // When user already has any New Task or Confirmation dialog open (e.g. copying links/args),
+        // suppress auto-clipboard popups WITHOUT stealing OS window focus.
+        if (prompt?.source === 'clipboard' && anyModalOpenRef.current) {
+          return
+        }
+        anyModalOpenRef.current = true
+        activePromptRef.current = true
+        setPromptQueue((prev) => [...prev, prompt])
+        if (prompt?.source === 'clipboard') {
+          void backend.showWindow()
+        }
       }),
       backend.onEvent('clipboard:batch', (urls: string[]) => {
+        if (anyModalOpenRef.current) {
+          return
+        }
         if (Array.isArray(urls) && urls.length > 0) {
-          setIncomingPrompt(null)
+          manualModalOpenRef.current = true
+          anyModalOpenRef.current = true
           setTorrentDraft(null)
           setBatchDraft(urls.join('\n'))
-          setModalOpen(true)
+          setManualModalOpen(true)
+          void backend.showWindow()
+        }
+      }),
+      backend.onEvent('cli:batch', (urls: string[]) => {
+        // Explicit multi-URL CLI invocation must never drop links OR clobber an open manual single/torrent/options draft (R14-20).
+        if (Array.isArray(urls) && urls.length > 0) {
+          if (manualModalOpenRef.current) {
+            anyModalOpenRef.current = true
+            activePromptRef.current = true
+            setPromptQueue((prev) => [
+              ...prev,
+              ...urls.map((u, idx) => ({
+                promptId: `cli-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+                source: 'cli',
+                request: { url: u, source: 'cli' },
+              })),
+            ])
+            pushToast(`已将命令行传入的 ${urls.length} 条链接加入确认队列`, 'info')
+            return
+          }
+          manualModalOpenRef.current = true
+          anyModalOpenRef.current = true
+          setTorrentDraft(null)
+          setBatchDraft((prev) => (prev.trim() ? `${prev.trim()}\n${urls.join('\n')}` : urls.join('\n')))
+          setManualModalOpen(true)
+          if (activePromptRef.current) {
+            pushToast('已加载命令行批量链接，处理完当前确认弹窗后展示', 'info')
+          }
         }
       }),
       backend.onEvent('ui:open-new-task', () => {
-        setIncomingPrompt(null)
+        if (activePromptRef.current) {
+          pushToast('请先处理当前的下载确认弹窗', 'info')
+          return
+        }
+        if (manualModalOpenRef.current) {
+          return
+        }
+        manualModalOpenRef.current = true
+        anyModalOpenRef.current = true
         setBatchDraft('')
         setTorrentDraft(null)
-        setModalOpen(true)
+        setManualModalOpen(true)
       }),
     ]
 
-    // Dispatch any valid URL / .torrent argument passed at cold startup once listeners are ready.
-    void backend.flushStartupArgs()
+    void (async () => {
+      try {
+        const [initTasks, initSettings, initStats, initSys] = await Promise.all([
+          backend.listTasks(),
+          backend.getSettings(),
+          backend.getStats(),
+          backend.getSystemInfo(),
+        ])
+        if (cancelled) return
+        hydrated = true
+        // Merge live events received while Promise.all was in flight: drop IDs deleted during
+        // init and resolve overlapping IDs by newest updatedAt timestamp (R13-13).
+        setTasks((prev) => {
+          const map = new Map<string, Task>()
+          for (const t of initTasks || []) {
+            if (!removedDuringInit.has(t.id)) {
+              map.set(t.id, t)
+            }
+          }
+          for (const t of prev) {
+            const existing = map.get(t.id)
+            if (
+              !existing ||
+              new Date(t.updatedAt).getTime() >= new Date(existing.updatedAt).getTime()
+            ) {
+              if (t.btFilesOmitted && !t.btFiles && existing?.btFiles) {
+                map.set(t.id, { ...t, btFiles: existing.btFiles, btFilesOmitted: false })
+              } else {
+                map.set(t.id, t)
+              }
+            }
+          }
+          return Array.from(map.values()).sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          )
+        })
+        if (initSettings) setSettings(initSettings)
+        if (initStats) setStats(initStats)
+        if (initSys) {
+          setApiStatus({
+            running: initSys.apiRunning,
+            port: initSys.apiPort,
+            error: initSys.apiError,
+          })
+        }
+      } catch (err) {
+        console.error('init failed:', err)
+      } finally {
+        if (!cancelled) {
+          // Dispatch cold-start CLI arguments AND buffered cold-wake prompts ONLY AFTER hydration & active listeners.
+          void backend.flushStartupArgs()
+        }
+      }
+    })()
 
     return () => {
+      cancelled = true
       unsubs.forEach((fn) => fn())
     }
   }, [pushToast])
 
-  // Keyboard shortcut Ctrl+N for New Task
+  // Keyboard shortcut Ctrl+N for New Task & Escape for ConfirmDialog
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && confirmDialog) {
+        e.preventDefault()
+        updateConfirmDialog(null)
+        return
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault()
-        setIncomingPrompt(null)
+        if (activePromptRef.current || confirmDialog) {
+          pushToast('请先处理当前的确认弹窗', 'info')
+          return
+        }
+        if (manualModalOpenRef.current) {
+          return
+        }
+        manualModalOpenRef.current = true
+        anyModalOpenRef.current = true
         setBatchDraft('')
         setTorrentDraft(null)
-        setModalOpen(true)
+        setManualModalOpen(true)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [pushToast, confirmDialog])
 
-  // Drag & drop .torrent file onto window
+  // Drag & drop one or more .torrent files onto window without clobbering open drafts or text selection drags (R14-20)
   const handleDrop = (e: React.DragEvent) => {
+    if (!Array.from(e.dataTransfer?.types || []).includes('Files')) {
+      return
+    }
     e.preventDefault()
-    const file = e.dataTransfer.files?.[0]
-    if (!file) return
-    if (file.name.toLowerCase().endsWith('.torrent')) {
+    const files = Array.from(e.dataTransfer.files || []).filter((f) =>
+      f.name.toLowerCase().endsWith('.torrent')
+    )
+    if (files.length === 0) return
+
+    const queueAll = anyModalOpenRef.current || files.length > 1
+    let queuedCount = 0
+    for (const file of files) {
+      if (file.size <= 0) {
+        pushToast(`种子文件「${file.name}」为空文件（0 字节），已拒绝加载`, 'error')
+        continue
+      }
+      if (file.size > 16 * 1024 * 1024) {
+        pushToast(`种子文件「${file.name}」超过 16 MB 限制，已拒绝加载`, 'error')
+        continue
+      }
+      anyModalOpenRef.current = true
       const reader = new FileReader()
+      reader.onerror = () => {
+        syncModalRefs()
+        pushToast(`读取种子文件「${file.name}」失败`, 'error')
+      }
       reader.onload = () => {
         const res = String(reader.result || '')
         const base64 = res.includes(',') ? res.split(',')[1] : res
-        setIncomingPrompt(null)
+        if (queueAll || manualModalOpenRef.current || activePromptRef.current) {
+          anyModalOpenRef.current = true
+          activePromptRef.current = true
+          setPromptQueue((prev) => [
+            ...prev,
+            {
+              promptId: `drop-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              source: 'manual',
+              request: {
+                url: '',
+                torrentBase64: base64,
+                filename: file.name,
+                type: 'bt',
+                source: 'manual',
+              },
+            },
+          ])
+          return
+        }
+        manualModalOpenRef.current = true
+        anyModalOpenRef.current = true
         setBatchDraft('')
         setTorrentDraft({ name: file.name, base64 })
-        setModalOpen(true)
+        setManualModalOpen(true)
       }
       reader.readAsDataURL(file)
+      queuedCount++
+    }
+    if (queueAll && queuedCount > 0) {
+      pushToast(`已将 ${queuedCount} 个种子加入确认队列`, 'info')
     }
   }
 
   const toggleTheme = async () => {
-    const nextTheme = settings.theme === 'dark' ? 'light' : 'dark'
-    const updated = { ...settings, theme: nextTheme as 'dark' | 'light' }
-    setSettings(updated)
+    const prevTheme = settings.theme
+    const nextTheme: 'dark' | 'light' = prevTheme === 'dark' ? 'light' : 'dark'
+    const seq = ++themeSeqRef.current
+    setSettings((prev) => ({ ...prev, theme: nextTheme }))
     try {
-      await backend.updateSettings(updated)
-    } catch {}
+      const saved = await backend.setTheme(nextTheme)
+      if (seq !== themeSeqRef.current) return
+      if (saved && saved.apiToken) {
+        setSettings(saved)
+      }
+    } catch (err: any) {
+      if (seq !== themeSeqRef.current) return
+      setSettings((prev) => ({ ...prev, theme: prevTheme }))
+      pushToast(`切换主题失败：${err?.message || err}`, 'error')
+    }
   }
 
   const counts = useMemo(() => {
@@ -298,15 +502,20 @@ export default function App() {
   ]
 
   const openManualNewTask = () => {
-    setIncomingPrompt(null)
+    manualModalOpenRef.current = true
+    anyModalOpenRef.current = true
     setBatchDraft('')
     setTorrentDraft(null)
-    setModalOpen(true)
+    setManualModalOpen(true)
   }
 
   return (
     <div
-      onDragOver={(e) => e.preventDefault()}
+      onDragOver={(e) => {
+        if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+          e.preventDefault()
+        }
+      }}
       onDrop={handleDrop}
       className="h-screen w-screen flex bg-slate-50 dark:bg-surface-950 text-slate-900 dark:text-slate-100 overflow-hidden"
     >
@@ -391,13 +600,21 @@ export default function App() {
           <button
             onClick={() => setNav('settings')}
             className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[11px] text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-surface-900 transition-colors"
-            title="点击查看浏览器接管设置与配对 Token"
+            title={
+              apiStatus.running
+                ? '点击查看浏览器接管设置与配对 Token'
+                : `本地 API 监听失败：${apiStatus.error || '端口冲突'}`
+            }
           >
             <span className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              接管桥接在线
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  apiStatus.running ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'
+                }`}
+              />
+              {apiStatus.running ? '接管桥接在线' : '接管桥接离线'}
             </span>
-            <span className="font-mono">:{settings.apiPort}</span>
+            <span className="font-mono">:{apiStatus.port || settings.apiPort}</span>
           </button>
         </div>
       </aside>
@@ -419,8 +636,10 @@ export default function App() {
             </div>
           ) : (
             <div className="text-xs font-medium text-slate-500 dark:text-slate-400 flex items-center gap-2">
-              <Wifi className="w-4 h-4 text-emerald-500" />
-              本地 API 监听于 127.0.0.1:{settings.apiPort}
+              <Wifi className={`w-4 h-4 ${apiStatus.running ? 'text-emerald-500' : 'text-rose-500'}`} />
+              {apiStatus.running
+                ? `本地 API 监听于 127.0.0.1:${apiStatus.port || settings.apiPort}`
+                : `本地 API 监听异常（端口 ${apiStatus.port || settings.apiPort}）`}
             </div>
           )}
 
@@ -449,8 +668,10 @@ export default function App() {
             {nav === 'completed' && counts.completed > 0 && (
               <button
                 onClick={() => {
-                  void backend.clearCompleted()
-                  pushToast('已清除已完成列表记录（保留磁盘文件）', 'info')
+                  void backend
+                    .clearCompleted()
+                    .then(() => pushToast('已清除已完成列表记录（保留磁盘文件）', 'info'))
+                    .catch((e) => pushToast(`清空记录失败：${e}`, 'error'))
                 }}
                 className="px-2.5 py-1.5 rounded-xl text-xs font-medium text-rose-500 hover:bg-rose-500/10"
               >
@@ -459,15 +680,48 @@ export default function App() {
             )}
 
             {nav === 'trash' && counts.trash > 0 && (
-              <button
-                onClick={() => {
-                  void backend.emptyTrash(false)
-                  pushToast('已清空回收站记录', 'info')
-                }}
-                className="px-2.5 py-1.5 rounded-xl text-xs font-medium text-rose-500 hover:bg-rose-500/10"
-              >
-                清空回收站
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={() => {
+                    updateConfirmDialog({
+                      title: '清空回收站记录',
+                      message: '确定清空回收站中的所有任务记录吗？（本地磁盘文件将被保留）',
+                      confirmLabel: '清空记录',
+                      danger: false,
+                      onConfirm: () => {
+                        updateConfirmDialog(null)
+                        void backend
+                          .emptyTrash(false)
+                          .then(() => pushToast('已清空回收站记录（保留磁盘文件）', 'info'))
+                          .catch((e) => pushToast(`清空回收站失败：${e}`, 'error'))
+                      },
+                    })
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-surface-800"
+                >
+                  清空记录
+                </button>
+                <button
+                  onClick={() => {
+                    updateConfirmDialog({
+                      title: '彻底清空回收站',
+                      message: '确定彻底清空回收站并删除对应本地磁盘文件吗？此操作不可撤销。',
+                      confirmLabel: '彻底删除',
+                      danger: true,
+                      onConfirm: () => {
+                        updateConfirmDialog(null)
+                        void backend
+                          .emptyTrash(true)
+                          .then(() => pushToast('已彻底清空回收站及本地文件', 'info'))
+                          .catch((e) => pushToast(`彻底清空失败：${e}`, 'error'))
+                      },
+                    })
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl text-xs font-medium text-rose-500 hover:bg-rose-500/10"
+                >
+                  彻底清空（含文件）
+                </button>
+              </div>
             )}
 
             <button
@@ -483,7 +737,32 @@ export default function App() {
         {/* Scrollable Body */}
         <div className="flex-1 overflow-y-auto p-5">
           {nav === 'settings' ? (
-            <SettingsView settings={settings} onSaved={setSettings} onToast={pushToast} />
+            <SettingsView
+              settings={settings}
+              onSaved={(next) => {
+                const proxyChanged = next.proxyUrl !== settings.proxyUrl
+                const hasRunningTasks = tasks.some(
+                  (t) => t.status === 'active' || t.status === 'seeding' || t.status === 'merging'
+                )
+                setSettings(next)
+                if (proxyChanged && hasRunningTasks) {
+                  pushToast('已将正在运行的下载任务无缝切换至新代理配置', 'info')
+                }
+                void backend
+                  .getSystemInfo()
+                  .then((info) => {
+                    if (info) {
+                      setApiStatus({
+                        running: info.apiRunning,
+                        port: info.apiPort,
+                        error: info.apiError,
+                      })
+                    }
+                  })
+                  .catch(() => {})
+              }}
+              onToast={pushToast}
+            />
           ) : filteredTasks.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto">
               <div className="w-16 h-16 rounded-2xl bg-slate-200/70 dark:bg-surface-900 border border-slate-200 dark:border-slate-800 flex items-center justify-center mb-4">
@@ -510,12 +789,37 @@ export default function App() {
                 <TaskCard
                   key={task.id}
                   task={task}
-                  onPause={(id) => void backend.pauseTask(id)}
-                  onResume={(id) => void backend.resumeTask(id)}
-                  onRetry={(id) => void backend.retryTask(id)}
-                  onTrash={(id) => void backend.trashTask(id)}
-                  onRestore={(id) => void backend.restoreTask(id)}
-                  onDelete={(id, del) => void backend.deleteTask(id, del)}
+                  onPause={(id) =>
+                    void backend.pauseTask(id).catch((e) => pushToast(`暂停失败：${e}`, 'error'))
+                  }
+                  onResume={(id) =>
+                    void backend.resumeTask(id).catch((e) => pushToast(`继续失败：${e}`, 'error'))
+                  }
+                  onRetry={(id) =>
+                    void backend.retryTask(id).catch((e) => pushToast(`重试失败：${e}`, 'error'))
+                  }
+                  onTrash={(id) =>
+                    void backend.trashTask(id).catch((e) => pushToast(`移入回收站失败：${e}`, 'error'))
+                  }
+                  onRestore={(id) =>
+                    void backend.restoreTask(id).catch((e) => pushToast(`还原失败：${e}`, 'error'))
+                  }
+                  onDelete={(id, del) => {
+                    if (!del) {
+                      void backend.deleteTask(id, false).catch((e) => pushToast(`删除失败：${e}`, 'error'))
+                      return
+                    }
+                    updateConfirmDialog({
+                      title: '彻底删除任务与本地文件',
+                      message: `确定彻底删除「${task.filename}」及其本地磁盘文件吗？此操作不可撤销。`,
+                      confirmLabel: '彻底删除',
+                      danger: true,
+                      onConfirm: () => {
+                        updateConfirmDialog(null)
+                        void backend.deleteTask(id, true).catch((e) => pushToast(`删除失败：${e}`, 'error'))
+                      },
+                    })
+                  }}
                   onOpenFile={(id) =>
                     void backend.openFile(id).catch((e) => pushToast(`无法打开文件：${e}`, 'error'))
                   }
@@ -523,7 +827,12 @@ export default function App() {
                     void backend.revealFile(id).catch((e) => pushToast(`无法定位目录：${e}`, 'error'))
                   }
                   onCopyURL={(u) => {
-                    navigator.clipboard.writeText(u).then(() => pushToast('已复制原始下载链接', 'success'))
+                    void backend
+                      .ignoreClipboardText(u)
+                      .catch(() => {})
+                      .finally(() => {
+                        navigator.clipboard.writeText(u).then(() => pushToast('已复制原始下载链接', 'success'))
+                      })
                   }}
                 />
               ))}
@@ -532,27 +841,110 @@ export default function App() {
         </div>
       </main>
 
-      {/* New Task / Browser Takeover Modal */}
+      {/* Manual New Task Modal (kept mounted when temporarily obscured by incoming takeover prompt — R7-06) */}
       <NewTaskModal
-        open={modalOpen}
+        key="manual"
+        open={manualModalOpen}
+        obscured={activePrompt !== null || confirmDialog !== null}
         settings={settings}
-        incomingPrompt={incomingPrompt}
+        incomingPrompt={null}
         initialBatchText={batchDraft}
         initialTorrent={torrentDraft}
         onClose={() => {
-          setModalOpen(false)
-          setIncomingPrompt(null)
+          syncModalRefs(false, activePromptRef.current, confirmOpenRef.current)
+          setManualModalOpen(false)
           setBatchDraft('')
           setTorrentDraft(null)
         }}
-        onCreated={(count) => {
-          pushToast(count > 1 ? `已批量添加 ${count} 个下载任务` : '下载任务已开始', 'success')
+        onCreated={(count, autoStarted) => {
+          pushToast(
+            count > 1
+              ? autoStarted
+                ? `已批量添加 ${count} 个下载任务`
+                : `已批量添加 ${count} 个任务（已暂停）`
+              : autoStarted
+              ? '下载任务已开始'
+              : '已加入下载列表（已暂停）',
+            'success'
+          )
           if (nav === 'settings' || nav === 'trash' || nav === 'completed') {
             setNav('all')
           }
         }}
         onToast={pushToast}
       />
+
+      {/* Incoming Browser Takeover / CLI / Clipboard Confirmation Queue Modal */}
+      {activePrompt && (
+        <NewTaskModal
+          key={activePrompt.promptId}
+          open={true}
+          obscured={confirmDialog !== null}
+          settings={settings}
+          incomingPrompt={activePrompt}
+          pendingCount={promptQueue.length}
+          onClose={() => {
+            const closedId = activePrompt.promptId
+            setPromptQueue((prev) => {
+              const next = prev.filter((p) => p.promptId !== closedId)
+              syncModalRefs(manualModalOpenRef.current, next.length > 0, confirmOpenRef.current)
+              return next
+            })
+          }}
+          onCreated={(count, autoStarted) => {
+            pushToast(
+              count > 1
+                ? autoStarted
+                  ? `已批量添加 ${count} 个下载任务`
+                  : `已批量添加 ${count} 个任务（已暂停）`
+                : autoStarted
+                ? '下载任务已开始'
+                : '已加入下载列表（已暂停）',
+              'success'
+            )
+            if (nav === 'settings' || nav === 'trash' || nav === 'completed') {
+              setNav('all')
+            }
+          }}
+          onToast={pushToast}
+        />
+      )}
+
+      {/* In-App Confirmation Dialog (replaces blocking WebView2 window.confirm — R14-20) */}
+      {confirmDialog && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-surface-900 border border-slate-200 dark:border-slate-700/80 shadow-2xl p-5 space-y-4">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {confirmDialog.title}
+              </h3>
+              <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed select-text">
+                {confirmDialog.message}
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => updateConfirmDialog(null)}
+                className="px-3.5 py-1.5 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-surface-800"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={confirmDialog.onConfirm}
+                className={`px-4 py-1.5 rounded-xl text-xs font-semibold text-white shadow-md ${
+                  confirmDialog.danger
+                    ? 'bg-rose-600 hover:bg-rose-500 shadow-rose-500/20'
+                    : 'bg-sky-600 hover:bg-sky-500 shadow-sky-500/20'
+                }`}
+              >
+                {confirmDialog.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Toast Stack */}
       <div className="fixed bottom-4 right-4 z-50 space-y-2 pointer-events-none">

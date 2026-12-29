@@ -93,9 +93,14 @@ export const TaskCard: React.FC<TaskCardProps> = ({
   onCopyURL,
 }) => {
   const [expanded, setExpanded] = useState(false)
+  const [btVisibleCount, setBtVisibleCount] = useState(200)
   const progress = getTaskProgress(task)
-  const isRunning = task.status === 'active' || task.status === 'merging' || task.status === 'seeding'
-  const isPausedOrQueued = task.status === 'paused' || task.status === 'queued'
+  const isPausable =
+    task.status === 'active' ||
+    task.status === 'queued' ||
+    task.status === 'merging' ||
+    task.status === 'seeding'
+  const isResumable = task.status === 'paused'
   const srcText = sourceLabel(task.source)
 
   const statusColor = {
@@ -251,6 +256,13 @@ export const TaskCard: React.FC<TaskCardProps> = ({
                   <Undo2 className="w-4 h-4" />
                 </button>
                 <button
+                  onClick={() => onDelete(task.id, false)}
+                  title="仅删除记录（保留磁盘文件）"
+                  className="px-2 py-1.5 rounded-xl text-[11px] font-medium text-slate-500 hover:text-amber-500 hover:bg-amber-500/10 transition-colors"
+                >
+                  删记录
+                </button>
+                <button
                   onClick={() => onDelete(task.id, true)}
                   title="彻底删除（含文件）"
                   className="p-2 rounded-xl text-slate-500 hover:text-rose-500 hover:bg-rose-500/10 transition-colors"
@@ -260,7 +272,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
               </>
             ) : (
               <>
-                {isRunning && (
+                {isPausable && (
                   <button
                     onClick={() => onPause(task.id)}
                     title="暂停下载"
@@ -270,7 +282,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
                   </button>
                 )}
 
-                {isPausedOrQueued && (
+                {isResumable && (
                   <button
                     onClick={() => onResume(task.id)}
                     title="继续下载"
@@ -290,7 +302,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
                   </button>
                 )}
 
-                {task.status === 'completed' && task.filePath && (
+                {(task.status === 'completed' || (task.status === 'seeding' && Boolean(task.completedAt))) && task.filePath && (
                   <button
                     onClick={() => onOpenFile(task.id)}
                     title="打开文件"
@@ -333,7 +345,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
       {expanded && (
         <div className="px-4 pb-4 pt-2 border-t border-slate-100 dark:border-slate-800/80 space-y-3 text-xs">
           {/* Multi-segment detailed grid */}
-          {task.type === 'http' && task.segments && task.segments.length > 0 && (
+          {task.type === 'http' && task.totalSize > 0 && task.segments && task.segments.length > 0 && (
             <div>
               <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1.5 flex items-center justify-between">
                 <span>多线程分片状态（共 {task.segments.length} 个分片{task.resumable ? ' · 支持断点续传' : ' · 单流模式'}）</span>
@@ -350,8 +362,11 @@ export const TaskCard: React.FC<TaskCardProps> = ({
                 种子包含文件（{task.btFiles.length} 个）
               </div>
               <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
-                {task.btFiles.map((f) => {
-                  const fpct = f.size > 0 ? Math.min(100, (f.downloaded / f.size) * 100) : 0
+                {task.btFiles.slice(0, btVisibleCount).map((f) => {
+                  const isDone =
+                    task.status === 'completed' || task.status === 'seeding' || Boolean(task.completedAt)
+                  const fpct =
+                    f.size > 0 ? Math.min(100, (f.downloaded / f.size) * 100) : isDone ? 100 : 0
                   return (
                     <div
                       key={f.index}
@@ -366,6 +381,15 @@ export const TaskCard: React.FC<TaskCardProps> = ({
                     </div>
                   )
                 })}
+                {task.btFiles.length > btVisibleCount && (
+                  <button
+                    type="button"
+                    onClick={() => setBtVisibleCount((n) => n + 200)}
+                    className="w-full py-1.5 rounded-lg text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:bg-sky-500/10 transition-colors"
+                  >
+                    显示更多文件（已显示 {btVisibleCount} / {task.btFiles.length}）
+                  </button>
+                )}
               </div>
             </div>
           )}

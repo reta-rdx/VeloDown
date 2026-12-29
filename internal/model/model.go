@@ -69,14 +69,19 @@ type HLSVariantInfo struct {
 }
 
 type Task struct {
-	ID          string            `json:"id"`
-	Type        TaskType          `json:"type"`
-	Status      TaskStatus        `json:"status"`
-	URL         string            `json:"url"`
-	FinalURL    string            `json:"finalUrl"`
-	Filename    string            `json:"filename"`
-	SaveDir     string            `json:"saveDir"`
-	FilePath    string            `json:"filePath"`
+	ID              string            `json:"id"`
+	Type            TaskType          `json:"type"`
+	Status          TaskStatus        `json:"status"`
+	URL                string            `json:"url"`
+	FinalURL           string            `json:"finalUrl"`
+	RedirectTainted    bool              `json:"redirectTainted,omitempty"`
+	RedirectTaintLevel int               `json:"redirectTaintLevel,omitempty"`
+	Filename           string            `json:"filename"`
+	CustomFilename bool              `json:"customFilename,omitempty"`
+	AutoCategorize bool              `json:"autoCategorize,omitempty"`
+	BaseSaveDir    string            `json:"baseSaveDir,omitempty"`
+	SaveDir        string            `json:"saveDir"`
+	FilePath       string            `json:"filePath"`
 	MimeType    string            `json:"mimeType"`
 	Headers     map[string]string `json:"headers,omitempty"`
 	Referer     string            `json:"referer"`
@@ -90,15 +95,20 @@ type Task struct {
 	UploadSpeed int64 `json:"uploadSpeed"`
 	ETA         int64 `json:"eta"`
 
-	Connections int       `json:"connections"`
-	ActiveConns int       `json:"activeConns"`
-	Resumable   bool      `json:"resumable"`
-	Segments    []Segment `json:"segments,omitempty"`
+	Connections  int       `json:"connections"`
+	ActiveConns  int       `json:"activeConns"`
+	Resumable    bool      `json:"resumable"`
+	ETag         string    `json:"etag,omitempty"`
+	LastModified string    `json:"lastModified,omitempty"`
+	Segments     []Segment `json:"segments,omitempty"`
 
 	// BitTorrent fields
-	BTInfoHash  string   `json:"btInfoHash,omitempty"`
-	TorrentData []byte   `json:"-"`
-	BTFiles     []BTFile `json:"btFiles,omitempty"`
+	BTInfoHash     string   `json:"btInfoHash,omitempty"`
+	BTInfoHashV2   string   `json:"btInfoHashV2,omitempty"`
+	HasTorrentData bool     `json:"hasTorrentData,omitempty"`
+	TorrentData    []byte   `json:"-"`
+	BTFiles        []BTFile `json:"btFiles,omitempty"`
+	BTFilesOmitted bool     `json:"btFilesOmitted,omitempty"`
 	Peers       int      `json:"peers"`
 	Seeds       int      `json:"seeds"`
 	Ratio       float64  `json:"ratio"`
@@ -108,6 +118,13 @@ type Task struct {
 	HLSDoneSegments  int    `json:"hlsDoneSegments"`
 	HLSEncrypted     bool   `json:"hlsEncrypted"`
 	HLSVariant       string `json:"hlsVariant,omitempty"`
+
+	// Persistent recovery & lifecycle flags (replaces fragile error-string matching and RAM-only flags)
+	NeedsFullReset       bool   `json:"needsFullReset,omitempty"`
+	CleanHLSOnStart      bool   `json:"cleanHlsOnStart,omitempty"`
+	CleanBTPiecesOnStart bool   `json:"cleanBtPiecesOnStart,omitempty"`
+	StalePartPath        string `json:"stalePartPath,omitempty"`
+	StaleHLSDir          string `json:"staleHlsDir,omitempty"`
 
 	SpeedLimit  int64      `json:"speedLimit"`
 	Error       string     `json:"error,omitempty"`
@@ -146,10 +163,42 @@ func (t *Task) Clone() *Task {
 	return &cp
 }
 
+// CloneWithoutBTFiles returns a deep copy of Task omitting BTFiles and flagging BTFilesOmitted
+// so intermediate progress ticks on large multi-file torrents avoid copying thousands of entries (R16-03).
+func (t *Task) CloneWithoutBTFiles() *Task {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	cp.BTFiles = nil
+	cp.BTFilesOmitted = true
+	if t.Headers != nil {
+		cp.Headers = make(map[string]string, len(t.Headers))
+		for k, v := range t.Headers {
+			cp.Headers[k] = v
+		}
+	}
+	if len(t.Segments) > 0 {
+		cp.Segments = make([]Segment, len(t.Segments))
+		copy(cp.Segments, t.Segments)
+	}
+	if len(t.TorrentData) > 0 {
+		cp.TorrentData = make([]byte, len(t.TorrentData))
+		copy(cp.TorrentData, t.TorrentData)
+	}
+	if t.CompletedAt != nil {
+		tm := *t.CompletedAt
+		cp.CompletedAt = &tm
+	}
+	return &cp
+}
+
 // IsSensitiveHeader reports whether a header name carries credentials or session secrets.
 func IsSensitiveHeader(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token":
+	case "cookie", "cookie2", "authorization", "proxy-authorization",
+		"x-api-key", "x-auth-token", "x-access-token", "x-session-id",
+		"private-token", "x-amz-security-token", "x-csrf-token":
 		return true
 	default:
 		return false
@@ -183,10 +232,11 @@ func (t *Task) StripSensitiveHeaders() {
 }
 
 type AddTaskRequest struct {
-	URL           string            `json:"url"`
-	TorrentBase64 string            `json:"torrentBase64,omitempty"`
-	Filename      string            `json:"filename,omitempty"`
-	SaveDir       string            `json:"saveDir,omitempty"`
+	URL            string            `json:"url"`
+	TorrentBase64  string            `json:"torrentBase64,omitempty"`
+	Filename       string            `json:"filename,omitempty"`
+	CustomFilename *bool             `json:"customFilename,omitempty"`
+	SaveDir        string            `json:"saveDir,omitempty"`
 	Headers       map[string]string `json:"headers,omitempty"`
 	Referer       string            `json:"referer,omitempty"`
 	Connections   int               `json:"connections,omitempty"`
@@ -199,15 +249,19 @@ type AddTaskRequest struct {
 }
 
 type ProbeResult struct {
-	URL         string           `json:"url"`
-	FinalURL    string           `json:"finalUrl"`
-	Type        TaskType         `json:"type"`
-	Filename    string           `json:"filename"`
-	TotalSize   int64            `json:"totalSize"`
-	Resumable   bool             `json:"resumable"`
-	MimeType    string           `json:"mimeType"`
-	HLSVariants []HLSVariantInfo `json:"hlsVariants,omitempty"`
-	Error       string           `json:"error,omitempty"`
+	URL                string           `json:"url"`
+	FinalURL           string           `json:"finalUrl"`
+	RedirectTainted    bool             `json:"redirectTainted,omitempty"`
+	RedirectTaintLevel int              `json:"redirectTaintLevel,omitempty"`
+	Type               TaskType         `json:"type"`
+	Filename     string           `json:"filename"`
+	TotalSize    int64            `json:"totalSize"`
+	Resumable    bool             `json:"resumable"`
+	ETag         string           `json:"etag,omitempty"`
+	LastModified string           `json:"lastModified,omitempty"`
+	MimeType     string           `json:"mimeType"`
+	HLSVariants  []HLSVariantInfo `json:"hlsVariants,omitempty"`
+	Error        string           `json:"error,omitempty"`
 }
 
 type Settings struct {
@@ -234,6 +288,15 @@ type Settings struct {
 	SoundOnComplete       bool     `json:"soundOnComplete"`
 }
 
+func (s Settings) Clone() Settings {
+	cp := s
+	if s.ClipboardExtensions != nil {
+		cp.ClipboardExtensions = make([]string, len(s.ClipboardExtensions))
+		copy(cp.ClipboardExtensions, s.ClipboardExtensions)
+	}
+	return cp
+}
+
 type GlobalStats struct {
 	DownloadSpeed  int64 `json:"downloadSpeed"`
 	UploadSpeed    int64 `json:"uploadSpeed"`
@@ -256,7 +319,10 @@ type SystemInfo struct {
 	FFmpegAvailable  bool   `json:"ffmpegAvailable"`
 	FFmpegPath       string `json:"ffmpegPath"`
 	APIPort          int    `json:"apiPort"`
-	NativeHostReady  bool   `json:"nativeHostReady"`
-	ExecutablePath   string `json:"executablePath"`
+	APIRunning       bool   `json:"apiRunning"`
+	APIError         string `json:"apiError,omitempty"`
+	NativeHostReady      bool   `json:"nativeHostReady"`
+	EffectiveExtensionID string `json:"effectiveExtensionId,omitempty"`
+	ExecutablePath       string `json:"executablePath"`
 	ExtensionDir     string `json:"extensionDir"`
 }
